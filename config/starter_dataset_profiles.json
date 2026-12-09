@@ -1,0 +1,219 @@
+{
+  "schema_version": "1.0.0",
+  "description": "Declarative dataset profiles for the five DOMINGRIX AI starter papers. Every entry is strictly gated by BOTH paper_id and source_sha256; unknown papers or modified files receive zero influence.",
+  "profiles": [
+    {
+      "profile_id": "meigs_2008_figure_1b_incidence",
+      "paper_id": "01_Meigs_2008_Type_2_Diabetes",
+      "source_sha256": "8521b8ef8aab3997fa58b1bf6a582987a3a277a14ecc13c6a8af7791cc560527",
+      "worksheet_or_object": null,
+      "evidence_origin": "published_table_or_figure_extract",
+      "artifact_aliases": ["Figure 1", "Figure 1B"],
+      "semantic_kind": "stratum_incidence_partition",
+      "roles": {
+        "score_min_column": "genotype_score_min",
+        "score_max_column": "genotype_score_max",
+        "at_risk_column": "participants_at_risk",
+        "event_count_column": "incident_diabetes_cases"
+      },
+      "topic_keywords": ["genotype score", "participants at risk", "cumulative incidence"]
+    },
+    {
+      "profile_id": "meigs_2008_table_3_discrimination",
+      "paper_id": "01_Meigs_2008_Type_2_Diabetes",
+      "source_sha256": "18b538d9cb9ba9b63b890888cbefe3ecf2eeb95569bbb28ba28436b068bdbc31",
+      "worksheet_or_object": null,
+      "evidence_origin": "published_table_or_figure_extract",
+      "artifact_aliases": ["Table 3"],
+      "semantic_kind": "model_comparison_metrics",
+      "roles": {
+        "entity_column": "model",
+        "baseline_metric_column": "c_statistic_without_score",
+        "comparison_metric_column": "c_statistic_with_score",
+        "p_value_column": "p_value_for_difference",
+        "ci_pairs": [
+          {
+            "estimate": "c_statistic_without_score",
+            "lower": "ci95_lower_without_score",
+            "upper": "ci95_upper_without_score",
+            "domain_bounds": [0.0, 1.0]
+          },
+          {
+            "estimate": "c_statistic_with_score",
+            "lower": "ci95_lower_with_score",
+            "upper": "ci95_upper_with_score",
+            "domain_bounds": [0.0, 1.0]
+          }
+        ],
+        "entity_aliases": {
+          "Sex": ["sex-adjusted model", "sex- adjusted model", "adjusted for sex alone"],
+          "Sex and self-reported family history": [
+            "adjusted for sex and self-reported family history"
+          ],
+          "Clinical risk factors": ["clinical risk factors"]
+        },
+        "required_metric_keywords": ["c statistic", "c-statistic", "discrimination", "auc"],
+        "excluded_metric_keywords": [
+          "odds ratio",
+          "hazard ratio",
+          "integrated discrimination",
+          "reclassification",
+          "likelihood ratio"
+        ]
+      }
+    },
+    {
+      "profile_id": "cohen_2018_table_s7_concordance",
+      "paper_id": "02_Cohen_2018_CancerSEEK",
+      "source_sha256": "0b1c8bfa268fb7e8439080ff6357be0c35c19a2b9e7fe1349b2dbcc2a077dda5",
+      "worksheet_or_object": "Table S7",
+      "evidence_origin": "author_processed_data",
+      "artifact_aliases": ["Table S7"],
+      "semantic_kind": "observation_concordance_table",
+      "roles": {
+        "observation_id_column": "Sample ID #",
+        "binary_indicator_columns": {
+          "Mutation identified in tumor tissue": {
+            "positive_values": ["present"],
+            "negative_values": ["not detected"],
+            "semantic_keywords": ["primary tumor", "tumor", "identical", "concordance"]
+          }
+        }
+      }
+    },
+    {
+      "profile_id": "strittmatter_1993_one_per_family_e4",
+      "paper_id": "03_Strittmatter_1993_APOE_Alzheimers",
+      "source_sha256": "b4be98eb6ea8829ea839e0a282a31c11f257116e3edc6357465f3217323c99e9",
+      "worksheet_or_object": null,
+      "evidence_origin": "published_table_or_figure_extract",
+      "artifact_aliases": ["Figure 3", "FIG 3"],
+      "semantic_kind": "two_group_frequency_summary",
+      "roles": {
+        "group_column": "group",
+        "sample_size_column": "people",
+        "frequency_column": "reported_e4_allele_frequency",
+        "dispersion_column": "reported_plus_minus_value"
+      },
+      "topic_keywords": ["apoe", "allele", "frequency", "families", "unrelated controls"],
+      "assumption_notes": [
+        "Table provides group sample sizes (30 vs 91 people) and summary allele frequencies (0.50 ± 0.06 vs 0.16 ± 0.03), without individual pedigree genotypes required to recompute the non-parametric Z statistic."
+      ]
+    },
+    {
+      "profile_id": "strittmatter_1993_table_1_alleles",
+      "paper_id": "03_Strittmatter_1993_APOE_Alzheimers",
+      "source_sha256": "1bea710231bb06b1d58c57fbd11550d30e64136af25e0319a2c51a2def4a8b1d",
+      "worksheet_or_object": null,
+      "evidence_origin": "published_table_or_figure_extract",
+      "artifact_aliases": ["Table 1"],
+      "semantic_kind": "compositional_simplex_table",
+      "roles": {
+        "category_column": "allele",
+        "frequency_columns": [
+          "familial_alzheimers_frequency",
+          "study_controls_frequency",
+          "reference_20_controls_frequency"
+        ]
+      }
+    },
+    {
+      "profile_id": "parsons_2008_figure_2_survival",
+      "paper_id": "04_Parsons_2008_Glioblastoma",
+      "source_sha256": "5f77111969931f892934b2f72df2e7dcf338d23f05db7723455f82a74e1f872b",
+      "worksheet_or_object": null,
+      "evidence_origin": "published_table_or_figure_extract",
+      "artifact_aliases": ["Figure 2"],
+      "semantic_kind": "two_group_outcome_summary",
+      "roles": {
+        "entity_column": "idh1_status",
+        "sample_size_column": "n_in_survival_analysis",
+        "outcome_column": "median_overall_survival_years",
+        "required_metric_keywords": ["survival"]
+      }
+    },
+    {
+      "profile_id": "parsons_2008_table_2_altered_genes",
+      "paper_id": "04_Parsons_2008_Glioblastoma",
+      "source_sha256": "b3830a839841de20256606501828349f81afc2cbdafadab76a3d0db1a194d259",
+      "worksheet_or_object": null,
+      "evidence_origin": "published_table_or_figure_extract",
+      "artifact_aliases": ["Table 2"],
+      "semantic_kind": "entity_alteration_summary",
+      "roles": {
+        "entity_column": "gene",
+        "overall_percentage_column": "any_alteration_pct",
+        "fraction_percentage_pairs": [
+          ["point_mutation_tumor_count", "point_mutation_pct"],
+          ["amplification_tumor_count", "amplification_pct"],
+          ["deletion_tumor_count", "deletion_pct"]
+        ],
+        "cross_dataset_count_links": [
+          {
+            "target_sha256": "c5bce3363bc7c1950cc6040ed39102afc64cb2a94479d886c253490c27fae8e4",
+            "target_worksheet_or_object": "GeneAlterGBM",
+            "target_entity_column": "Gene",
+            "target_entity_delimiter": "@@",
+            "target_type_column": "Type",
+            "target_sample_column": "Sample",
+            "required_denominator": 22,
+            "subgroup_label": "22-sample subset covered by companion processed dataset",
+            "unmatched_denominator_note": "Fraction denominator differs from the 22-sample subset in the companion processed object, so that column can only be checked for internal ratio-to-percentage arithmetic.",
+            "column_event_map": {
+              "point_mutation_tumor_count": "Mut",
+              "amplification_tumor_count": "Amp",
+              "deletion_tumor_count": "Del"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "profile_id": "parsons_2008_rda_gene_alter",
+      "paper_id": "04_Parsons_2008_Glioblastoma",
+      "source_sha256": "c5bce3363bc7c1950cc6040ed39102afc64cb2a94479d886c253490c27fae8e4",
+      "worksheet_or_object": "GeneAlterGBM",
+      "evidence_origin": "author_processed_data",
+      "artifact_aliases": [],
+      "semantic_kind": "event_level_observation_log",
+      "roles": {
+        "entity_column": "Gene",
+        "entity_id_delimiter": "@@",
+        "event_type_column": "Type",
+        "sample_id_column": "Sample"
+      }
+    },
+    {
+      "profile_id": "mathys_2019_table_01_subjects",
+      "paper_id": "05_Mathys_2019_Alzheimers_Single_Cell",
+      "source_sha256": "43df2c7e50fcdf4e3935da51fb7a119e413bff6b8ed8cc9f420398e861813f0e",
+      "worksheet_or_object": "S1",
+      "evidence_origin": "author_processed_data",
+      "artifact_aliases": ["Supplementary Table 1", "Table S1", "Fig 2"],
+      "semantic_kind": "subject_metadata_table",
+      "roles": {
+        "subject_id_column": "Subject"
+      },
+      "topic_keywords": ["individuals", "cohort", "subjects", "phenotypic clustering"]
+    },
+    {
+      "profile_id": "mathys_2019_table_02_bulk_comparison",
+      "paper_id": "05_Mathys_2019_Alzheimers_Single_Cell",
+      "source_sha256": "1c29bcbd09acabe4f7960379d75b1f94f39d8599f2ca0d700be954fc4c3e35b5",
+      "worksheet_or_object": "bulk_comparison",
+      "evidence_origin": "author_processed_data",
+      "artifact_aliases": ["Supplementary Table 2"],
+      "semantic_kind": "multiple_testing_summary_table",
+      "roles": {
+        "entity_column": "cell-type",
+        "raw_p_column": "p-val",
+        "adjusted_p_column": "bonferroni.pval",
+        "adjustment_method": "bonferroni",
+        "family_size_mode": "table_row_count"
+      },
+      "assumption_notes": [
+        "Bonferroni family-size assumption: m=6 hypotheses inferred from the 6 major cell-type rows in worksheet 'bulk_comparison'; the worksheet preamble ('Bulk p-value rank enrichment test for DEGs identified in snRNA data.') does not explicitly state m."
+      ]
+    }
+  ]
+}

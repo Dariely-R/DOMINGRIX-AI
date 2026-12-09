@@ -1,21 +1,32 @@
-"""Phase 5 Evidence Verification Engine for DOMINGRIX AI.
+"""Phase 5 Evidence Verification Engine for DOMINGRIX AI (Reliability-Hardened).
 
 Matches extracted scientific claims against structured datasets, companion tables,
 figure captions, and published corrections using memory-bounded on-demand retrieval,
-atomic claim decomposition, quantitative and qualitative verification checks,
-conservative statistical disambiguation, and explainable categorical confidence.
+atomic claim decomposition, full quantitative assertion-coverage enforcement,
+non-circular semantic column matching, conservative statistical disambiguation,
+and explainable categorical confidence.
 
-Mandatory invariants:
+Core scientific invariants:
 - Final verdicts are strictly ``"Verified"``, ``"Contradicted"``, or ``"Cannot be assessed"``.
-- Structured evidence origins are strictly distinguished across three tiers:
-  ``"original_underlying_data"``, ``"author_processed_data"``, and
+- Unchecked quantitative assertions can never hide inside a ``"Verified"`` unit or
+  parent claim; verified sub-assertions are preserved as ``"Verified"`` atomic
+  subclaims while the parent rolls up conservatively.
+- Internal arithmetic consistency (``independence="internal_consistency"``,
+  ``verification_scope="internal_arithmetic_consistency"``) is strictly separated
+  from independent cross-artifact verification (``independence="independent_source"``).
+- Three structured evidence-origin tiers are enforced:
+  ``"original_underlying_data"`` (never auto-inferred without explicit manifest or
+  profile declaration), ``"author_processed_data"``, and
   ``"published_table_or_figure_extract"``, while ``"manuscript_narrative"`` is
-  tracked separately and can never verify an empirical claim by prose repetition.
-- Confidence is strictly categorical and attribute-explained (``"high"``,
-  ``"moderate"``, ``"low"``), with no arbitrary numerical confidence score.
-- All atomic sub-unit verdicts and verified subclaims remain preserved and
-  accessible on parent ``ClaimVerificationResult`` objects.
-- Offline and deterministic: no external AI APIs or API keys are used.
+  tracked separately and can never verify an empirical claim.
+- Executed calculations that disagree without proving falsity are classified as
+  ``discrepancy_category="inconsistent_unexplained"`` (resolving to
+  ``"Cannot be assessed"`` with an explicit non-falsification notice).
+- Optional dataset profiles in ``config/starter_dataset_profiles.json`` are
+  strictly gated by BOTH ``paper_id`` AND ``source_sha256``; unknown papers
+  receive zero influence.
+- Offline and deterministic: no paper-supplied code, no subprocesses, and no
+  external AI APIs or API keys are executed.
 """
 
 from __future__ import annotations
@@ -23,7 +34,6 @@ from __future__ import annotations
 from collections import Counter
 import csv
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 import itertools
 import json
 import math
@@ -34,7 +44,6 @@ from typing import Any, Protocol, runtime_checkable
 from src.claim_extractor import (
     CATEGORY_HYPOTHESIS,
     CATEGORY_INTERPRETATION,
-    CATEGORY_LIMITATION,
     ClaimExtractionConfig,
     ClaimProvenance,
     CollectionClaimsReport,
@@ -59,7 +68,8 @@ from src.document_reader import (
     read_document,
 )
 
-EVIDENCE_VERIFICATION_SCHEMA_VERSION = "1.0.0"
+EVIDENCE_VERIFICATION_SCHEMA_VERSION = "1.1.0"
+DEFAULT_PROFILES_REL_PATH = Path("config") / "starter_dataset_profiles.json"
 
 # Mandatory Final Verdicts
 VERDICT_VERIFIED = "Verified"
@@ -72,7 +82,7 @@ VALID_FINAL_VERDICTS: tuple[str, ...] = (
     VERDICT_CANNOT_BE_ASSESSED,
 )
 
-# Source types (separating structured evidence from manuscript narrative)
+# Source types
 SOURCE_TYPE_STRUCTURED_EVIDENCE = "structured_evidence"
 SOURCE_TYPE_CORRECTION_NOTICE = "correction_notice"
 SOURCE_TYPE_MANUSCRIPT_NARRATIVE = "manuscript_narrative"
@@ -94,23 +104,35 @@ STRUCTURED_EVIDENCE_ORIGINS: tuple[str, ...] = (
     ORIGIN_PUBLISHED_TABLE_OR_FIGURE,
 )
 
-# Origin rank (higher = stronger independence)
 _ORIGIN_RANK: dict[str, int] = {
     ORIGIN_ORIGINAL_UNDERLYING_DATA: 3,
     ORIGIN_AUTHOR_PROCESSED_DATA: 2,
     ORIGIN_PUBLISHED_TABLE_OR_FIGURE: 1,
 }
 
-# Verification scope tied strictly to highest supporting structured origin
+# Independence classification (separating self-table math from cross-artifact verification)
+INDEPENDENCE_INDEPENDENT_SOURCE = "independent_source"
+INDEPENDENCE_INTERNAL_CONSISTENCY = "internal_consistency"
+INDEPENDENCE_NONE = "none"
+
+VALID_INDEPENDENCE_MODES: tuple[str, ...] = (
+    INDEPENDENCE_INDEPENDENT_SOURCE,
+    INDEPENDENCE_INTERNAL_CONSISTENCY,
+    INDEPENDENCE_NONE,
+)
+
+# Verification scopes
 SCOPE_INDEPENDENT_RAW_DATA = "independent_raw_data_verification"
 SCOPE_AUTHOR_PROCESSED_DATA = "author_processed_data_verification"
 SCOPE_PUBLISHED_REPORT_CONSISTENCY = "published_report_consistency_verification"
+SCOPE_INTERNAL_ARITHMETIC = "internal_arithmetic_consistency"
 SCOPE_UNVERIFIED = "unverified"
 
 VALID_VERIFICATION_SCOPES: tuple[str, ...] = (
     SCOPE_INDEPENDENT_RAW_DATA,
     SCOPE_AUTHOR_PROCESSED_DATA,
     SCOPE_PUBLISHED_REPORT_CONSISTENCY,
+    SCOPE_INTERNAL_ARITHMETIC,
     SCOPE_UNVERIFIED,
 )
 
@@ -139,11 +161,13 @@ VALID_CONFIDENCE_LEVELS: tuple[str, ...] = (
 # Execution statuses
 EXEC_EXECUTED_ON_DATA = "executed_on_data"
 EXEC_TABLE_CROSS_CHECKED = "table_cross_checked"
+EXEC_INTERNAL_ARITHMETIC = "internal_arithmetic_executed"
 EXEC_PARTIALLY_EXECUTED = "partially_executed"
 EXEC_NOT_EXECUTED = "not_executed"
 
 # Discrepancy root-cause taxonomy
 DISCREPANCY_NONE = "none"
+DISCREPANCY_INCONSISTENT_UNEXPLAINED = "inconsistent_unexplained"
 DISCREPANCY_EXTRACTION_ERROR = "extraction_or_parsing_error"
 DISCREPANCY_METHODOLOGICAL_LIMITATION = "methodological_or_data_limitation"
 DISCREPANCY_PUBLISHED_REPORTING = "published_reporting_inconsistency"
@@ -151,13 +175,20 @@ DISCREPANCY_SOURCE_DATA = "source_data_inconsistency"
 
 VALID_DISCREPANCY_CATEGORIES: tuple[str, ...] = (
     DISCREPANCY_NONE,
+    DISCREPANCY_INCONSISTENT_UNEXPLAINED,
     DISCREPANCY_EXTRACTION_ERROR,
     DISCREPANCY_METHODOLOGICAL_LIMITATION,
     DISCREPANCY_PUBLISHED_REPORTING,
     DISCREPANCY_SOURCE_DATA,
 )
 
-# Assessment gap reasons (when verdict == "Cannot be assessed")
+NON_FALSIFICATION_NOTICE = (
+    "Executed calculation produced an unexplained numerical mismatch "
+    "(inconsistent_unexplained); this result does not establish whether the "
+    "scientific claim is true or false."
+)
+
+# Assessment gap reasons
 GAP_MISSING_UNDERLYING_DATA = "missing_underlying_data"
 GAP_PROSE_REPETITION_ONLY = "prose_repetition_only"
 GAP_RELATED_TABLE_LACKS_VARIABLES = "related_table_lacks_required_variables"
@@ -165,10 +196,13 @@ GAP_ANALYSIS_NOT_REPRODUCIBLE = "analysis_not_reproducible_from_summary_data"
 GAP_NON_EMPIRICAL_CLAIM = "non_empirical_interpretation_or_hypothesis"
 GAP_EXTERNAL_LITERATURE = "external_literature_reference"
 GAP_STATISTICAL_OR_DENOMINATOR_AMBIGUITY = "statistical_or_denominator_ambiguity"
+GAP_COLUMN_AMBIGUITY = "ambiguous_candidate_columns"
 GAP_AMBIGUOUS_OR_OCR_CORRUPTED = "ambiguous_or_ocr_corrupted_claim"
 GAP_PARTIAL_COMPOUND_VERIFICATION = "compound_claim_partially_unverifiable"
+GAP_UNCHECKED_QUANTITATIVE_ASSERTION = "unchecked_quantitative_assertion_present"
+GAP_INCONSISTENT_UNEXPLAINED = "inconsistent_unexplained_calculation"
+GAP_AFFECTED_BY_CORRECTION = "affected_by_published_correction"
 
-# Future Gemini Structured Outputs schema contract for semantic column alignment
 GEMINI_VERIFICATION_RESPONSE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -203,10 +237,14 @@ class VerificationConfig:
     """Configuration for Phase 5 evidence verification."""
 
     default_alpha: float = 0.05
+    min_unreferenced_concordance_rows: int = 10
+    min_referenced_concordance_rows: int = 3
     max_cached_small_table_rows: int = 200
     max_stream_scan_rows: int = 500_000
     project_root: Path | None = None
     manifest_csv_path: Path | None = None
+    profiles_json_path: Path | None = None
+    enable_dataset_profiles: bool = True
 
 
 @dataclass
@@ -217,8 +255,8 @@ class EvidenceProvenance:
     source_file: str
     source_sha256: str | None
     document_role: str
-    source_type: str  # "structured_evidence" | "correction_notice" | "manuscript_narrative"
-    evidence_origin: str | None  # One of STRUCTURED_EVIDENCE_ORIGINS, or None for manuscript_narrative
+    source_type: str
+    evidence_origin: str | None
     origin_classification_basis: str
     page_number: int | None = None
     section: str | None = None
@@ -277,6 +315,9 @@ class VerificationCheckRecord:
     formula_or_rule: str
     passed: bool | None
     discrepancy_category: str = DISCREPANCY_NONE
+    independence: str = INDEPENDENCE_INDEPENDENT_SOURCE
+    covered_tokens: list[str] = field(default_factory=list)
+    assumptions: list[str] = field(default_factory=list)
     statistical_context: dict[str, Any] = field(default_factory=dict)
     explanation: str = ""
 
@@ -287,6 +328,8 @@ class VerificationCheckRecord:
             raise ValueError(
                 f"Invalid discrepancy_category: {self.discrepancy_category}"
             )
+        if self.independence not in VALID_INDEPENDENCE_MODES:
+            raise ValueError(f"Invalid independence mode: {self.independence}")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -299,6 +342,9 @@ class VerificationCheckRecord:
             "formula_or_rule": self.formula_or_rule,
             "passed": self.passed,
             "discrepancy_category": self.discrepancy_category,
+            "independence": self.independence,
+            "covered_tokens": list(self.covered_tokens),
+            "assumptions": list(self.assumptions),
             "statistical_context": dict(self.statistical_context),
             "explanation": self.explanation,
         }
@@ -308,7 +354,7 @@ class VerificationCheckRecord:
 class ConfidenceAssessment:
     """Explainable attribute-based confidence level (no arbitrary numeric score)."""
 
-    level: str  # "high" | "moderate" | "low"
+    level: str
     highest_evidence_origin: str | None
     evidence_strength: str
     execution_status: str
@@ -342,15 +388,26 @@ class ConfidenceAssessment:
 def derive_allowed_verification_scope(
     verdict: str,
     matched_evidence: list[EvidenceProvenance],
+    independence: str = INDEPENDENCE_INDEPENDENT_SOURCE,
 ) -> str:
     """Derives the maximum scientifically defensible verification scope."""
     if verdict != VERDICT_VERIFIED:
         return SCOPE_UNVERIFIED
 
+    if independence == INDEPENDENCE_INTERNAL_CONSISTENCY:
+        return SCOPE_INTERNAL_ARITHMETIC
+
+    if independence != INDEPENDENCE_INDEPENDENT_SOURCE:
+        raise ValueError(
+            "A 'Verified' verdict requires independence in "
+            "{'independent_source', 'internal_consistency'}."
+        )
+
     structured_origins = [
         ev.evidence_origin
         for ev in matched_evidence
-        if ev.source_type in (SOURCE_TYPE_STRUCTURED_EVIDENCE, SOURCE_TYPE_CORRECTION_NOTICE)
+        if ev.source_type
+        in (SOURCE_TYPE_STRUCTURED_EVIDENCE, SOURCE_TYPE_CORRECTION_NOTICE)
         and ev.evidence_origin is not None
     ]
     if not structured_origins:
@@ -367,16 +424,20 @@ def derive_allowed_verification_scope(
     return SCOPE_PUBLISHED_REPORT_CONSISTENCY
 
 
-def _validate_scope_against_evidence(
+def _validate_scope_and_independence(
     verdict: str,
     verification_scope: str,
+    independence: str,
     matched_evidence: list[EvidenceProvenance],
+    confidence_level: str,
 ) -> None:
-    """Prevents any overstated verification scope relative to actual evidence origins."""
+    """Enforces scope, origin, and internal-consistency separation invariants."""
     if verdict not in VALID_FINAL_VERDICTS:
         raise ValueError(f"Invalid verdict: {verdict}")
     if verification_scope not in VALID_VERIFICATION_SCOPES:
         raise ValueError(f"Invalid verification_scope: {verification_scope}")
+    if independence not in VALID_INDEPENDENCE_MODES:
+        raise ValueError(f"Invalid independence: {independence}")
 
     if verdict != VERDICT_VERIFIED:
         if verification_scope != SCOPE_UNVERIFIED:
@@ -386,19 +447,44 @@ def _validate_scope_against_evidence(
             )
         return
 
-    allowed_scope = derive_allowed_verification_scope(verdict, matched_evidence)
+    if independence == INDEPENDENCE_INTERNAL_CONSISTENCY:
+        if verification_scope != SCOPE_INTERNAL_ARITHMETIC:
+            raise ValueError(
+                "Internal consistency checks must never be labeled as independent "
+                f"scientific verification; got scope '{verification_scope}'."
+            )
+        if confidence_level == CONFIDENCE_HIGH:
+            raise ValueError(
+                "Internal arithmetic consistency checks cannot receive 'high' confidence."
+            )
+        return
+
+    allowed_scope = derive_allowed_verification_scope(
+        verdict, matched_evidence, independence=independence
+    )
     scope_rank = {
         SCOPE_UNVERIFIED: 0,
-        SCOPE_PUBLISHED_REPORT_CONSISTENCY: 1,
-        SCOPE_AUTHOR_PROCESSED_DATA: 2,
-        SCOPE_INDEPENDENT_RAW_DATA: 3,
+        SCOPE_INTERNAL_ARITHMETIC: 1,
+        SCOPE_PUBLISHED_REPORT_CONSISTENCY: 2,
+        SCOPE_AUTHOR_PROCESSED_DATA: 3,
+        SCOPE_INDEPENDENT_RAW_DATA: 4,
     }
-    if verification_scope == SCOPE_UNVERIFIED:
-        raise ValueError("Verified result must carry a concrete verification_scope.")
+    if verification_scope in (SCOPE_UNVERIFIED, SCOPE_INTERNAL_ARITHMETIC):
+        raise ValueError(
+            "Independent Verified result must carry an external verification_scope."
+        )
     if scope_rank[verification_scope] > scope_rank[allowed_scope]:
         raise ValueError(
             f"Overstated verification_scope '{verification_scope}' is not supported by "
             f"matched evidence (maximum allowed scope: '{allowed_scope}')."
+        )
+    if (
+        verification_scope == SCOPE_PUBLISHED_REPORT_CONSISTENCY
+        and confidence_level == CONFIDENCE_HIGH
+    ):
+        raise ValueError(
+            "Claims verified solely against published_table_or_figure_extract "
+            "cannot receive 'high' confidence."
         )
 
 
@@ -410,7 +496,7 @@ class AtomicClaimUnit:
     parent_claim_id: str
     verbatim_clause: str
     parent_relative_char_span: tuple[int, int]
-    assertion_modality: str  # "quantitative" | "qualitative" | "mixed" | "non_empirical"
+    assertion_modality: str
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -432,37 +518,37 @@ class AtomicVerificationResult:
     evidence_strength: str
     confidence: ConfidenceAssessment
     reasoning: str
+    independence: str = INDEPENDENCE_NONE
     assessment_gap_reason: str | None = None
     matched_evidence: list[EvidenceProvenance] = field(default_factory=list)
     checks: list[VerificationCheckRecord] = field(default_factory=list)
+    assumptions: list[str] = field(default_factory=list)
     limitations: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
-        _validate_scope_against_evidence(
-            self.verdict, self.verification_scope, self.matched_evidence
+        if self.verdict == VERDICT_VERIFIED and self.independence == INDEPENDENCE_NONE:
+            self.independence = INDEPENDENCE_INDEPENDENT_SOURCE
+        _validate_scope_and_independence(
+            self.verdict,
+            self.verification_scope,
+            self.independence,
+            self.matched_evidence,
+            self.confidence.level,
         )
-        # Confidence cap: published table extracts alone can never yield "high" confidence Verified
-        if (
-            self.verdict == VERDICT_VERIFIED
-            and self.verification_scope == SCOPE_PUBLISHED_REPORT_CONSISTENCY
-            and self.confidence.level == CONFIDENCE_HIGH
-        ):
-            raise ValueError(
-                "Claims verified solely against published_table_or_figure_extract "
-                "cannot receive 'high' confidence."
-            )
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "unit": self.unit.to_dict(),
             "verdict": self.verdict,
             "verification_scope": self.verification_scope,
+            "independence": self.independence,
             "evidence_strength": self.evidence_strength,
             "assessment_gap_reason": self.assessment_gap_reason,
             "confidence": self.confidence.to_dict(),
             "reasoning": self.reasoning,
             "matched_evidence": [ev.to_dict() for ev in self.matched_evidence],
             "checks": [chk.to_dict() for chk in self.checks],
+            "assumptions": list(self.assumptions),
             "limitations": list(self.limitations),
         }
 
@@ -482,10 +568,12 @@ class ClaimVerificationResult:
     evidence_strength: str
     confidence: ConfidenceAssessment
     reasoning_summary: str
+    independence: str = INDEPENDENCE_NONE
     assessment_gap_reason: str | None = None
     matched_evidence: list[EvidenceProvenance] = field(default_factory=list)
     checks: list[VerificationCheckRecord] = field(default_factory=list)
     discrepancy_categories: list[str] = field(default_factory=list)
+    assumptions: list[str] = field(default_factory=list)
     limitations_and_assumptions: list[str] = field(default_factory=list)
     unavailable_data: list[str] = field(default_factory=list)
     uncertainty_flags: list[str] = field(default_factory=list)
@@ -493,19 +581,18 @@ class ClaimVerificationResult:
 
     def __post_init__(self) -> None:
         if not self.atomic_results:
-            raise ValueError("ClaimVerificationResult must contain at least 1 atomic result.")
-        _validate_scope_against_evidence(
-            self.verdict, self.verification_scope, self.matched_evidence
-        )
-        if (
-            self.verdict == VERDICT_VERIFIED
-            and self.verification_scope == SCOPE_PUBLISHED_REPORT_CONSISTENCY
-            and self.confidence.level == CONFIDENCE_HIGH
-        ):
             raise ValueError(
-                "Claims verified solely against published_table_or_figure_extract "
-                "cannot receive 'high' confidence."
+                "ClaimVerificationResult must contain at least 1 atomic result."
             )
+        if self.verdict == VERDICT_VERIFIED and self.independence == INDEPENDENCE_NONE:
+            self.independence = INDEPENDENCE_INDEPENDENT_SOURCE
+        _validate_scope_and_independence(
+            self.verdict,
+            self.verification_scope,
+            self.independence,
+            self.matched_evidence,
+            self.confidence.level,
+        )
 
     @property
     def atomic_verdict_counts(self) -> dict[str, int]:
@@ -518,6 +605,24 @@ class ClaimVerificationResult:
             u.unit.unit_id
             for u in self.atomic_results
             if u.verdict == VERDICT_VERIFIED
+        ]
+
+    @property
+    def independently_verified_subclaim_ids(self) -> list[str]:
+        return [
+            u.unit.unit_id
+            for u in self.atomic_results
+            if u.verdict == VERDICT_VERIFIED
+            and u.independence == INDEPENDENCE_INDEPENDENT_SOURCE
+        ]
+
+    @property
+    def internal_consistency_subclaim_ids(self) -> list[str]:
+        return [
+            u.unit.unit_id
+            for u in self.atomic_results
+            if u.verdict == VERDICT_VERIFIED
+            and u.independence == INDEPENDENCE_INTERNAL_CONSISTENCY
         ]
 
     @property
@@ -545,17 +650,21 @@ class ClaimVerificationResult:
             "is_decomposed": self.is_decomposed,
             "verdict": self.verdict,
             "verification_scope": self.verification_scope,
+            "independence": self.independence,
             "evidence_strength": self.evidence_strength,
             "assessment_gap_reason": self.assessment_gap_reason,
             "confidence": self.confidence.to_dict(),
             "atomic_verdict_counts": self.atomic_verdict_counts,
             "verified_subclaim_ids": self.verified_subclaim_ids,
+            "independently_verified_subclaim_ids": self.independently_verified_subclaim_ids,
+            "internal_consistency_subclaim_ids": self.internal_consistency_subclaim_ids,
             "contradicted_subclaim_ids": self.contradicted_subclaim_ids,
             "unassessed_subclaim_ids": self.unassessed_subclaim_ids,
             "atomic_results": [u.to_dict() for u in self.atomic_results],
             "matched_evidence": [ev.to_dict() for ev in self.matched_evidence],
             "checks": [chk.to_dict() for chk in self.checks],
             "discrepancy_categories": list(self.discrepancy_categories),
+            "assumptions": list(self.assumptions),
             "reasoning_summary": self.reasoning_summary,
             "limitations_and_assumptions": list(self.limitations_and_assumptions),
             "unavailable_data": list(self.unavailable_data),
@@ -575,6 +684,7 @@ class PaperVerificationReport:
     def summary(self) -> dict[str, Any]:
         by_verdict = Counter(r.verdict for r in self.results)
         by_scope = Counter(r.verification_scope for r in self.results)
+        by_ind = Counter(r.independence for r in self.results)
         by_strength = Counter(r.evidence_strength for r in self.results)
         by_conf = Counter(r.confidence.level for r in self.results)
         by_gap = Counter(
@@ -584,13 +694,24 @@ class PaperVerificationReport:
         )
         atomic_total = sum(len(r.atomic_results) for r in self.results)
         atomic_verified = sum(len(r.verified_subclaim_ids) for r in self.results)
+        atomic_ind_verified = sum(
+            len(r.independently_verified_subclaim_ids) for r in self.results
+        )
+        atomic_int_verified = sum(
+            len(r.internal_consistency_subclaim_ids) for r in self.results
+        )
         return {
             "total_claims": len(self.results),
             "total_atomic_units": atomic_total,
             "verified_atomic_units": atomic_verified,
-            "decomposed_claims_count": sum(1 for r in self.results if r.is_decomposed),
+            "independently_verified_atomic_units": atomic_ind_verified,
+            "internal_consistency_atomic_units": atomic_int_verified,
+            "decomposed_claims_count": sum(
+                1 for r in self.results if r.is_decomposed
+            ),
             "by_verdict": {v: by_verdict.get(v, 0) for v in VALID_FINAL_VERDICTS},
             "by_verification_scope": dict(sorted(by_scope.items())),
+            "by_independence": dict(sorted(by_ind.items())),
             "by_evidence_strength": dict(sorted(by_strength.items())),
             "by_confidence_level": dict(sorted(by_conf.items())),
             "by_assessment_gap_reason": dict(sorted(by_gap.items())),
@@ -607,18 +728,16 @@ class PaperVerificationReport:
 
 @dataclass
 class CollectionVerificationReport:
-    """Collection-wide Phase 5 verification report."""
+    """Collection-wide Phase 5 verification report (deterministic payload)."""
 
     papers: list[PaperVerificationReport] = field(default_factory=list)
     verifier_backend: str = "deterministic_v1"
-    generated_at: str = field(
-        default_factory=lambda: datetime.now(timezone.utc).isoformat()
-    )
 
     def summary(self) -> dict[str, Any]:
         all_res = [r for p in self.papers for r in p.results]
         by_verdict = Counter(r.verdict for r in all_res)
         by_scope = Counter(r.verification_scope for r in all_res)
+        by_ind = Counter(r.independence for r in all_res)
         by_strength = Counter(r.evidence_strength for r in all_res)
         by_conf = Counter(r.confidence.level for r in all_res)
         by_gap = Counter(
@@ -633,8 +752,15 @@ class CollectionVerificationReport:
             "total_verified_atomic_units": sum(
                 len(r.verified_subclaim_ids) for r in all_res
             ),
+            "total_independently_verified_atomic_units": sum(
+                len(r.independently_verified_subclaim_ids) for r in all_res
+            ),
+            "total_internal_consistency_atomic_units": sum(
+                len(r.internal_consistency_subclaim_ids) for r in all_res
+            ),
             "by_verdict": {v: by_verdict.get(v, 0) for v in VALID_FINAL_VERDICTS},
             "by_verification_scope": dict(sorted(by_scope.items())),
+            "by_independence": dict(sorted(by_ind.items())),
             "by_evidence_strength": dict(sorted(by_strength.items())),
             "by_confidence_level": dict(sorted(by_conf.items())),
             "by_assessment_gap_reason": dict(sorted(by_gap.items())),
@@ -644,7 +770,6 @@ class CollectionVerificationReport:
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": EVIDENCE_VERIFICATION_SCHEMA_VERSION,
-            "generated_at": self.generated_at,
             "verifier_backend": self.verifier_backend,
             "summary": self.summary(),
             "papers": [p.to_dict() for p in self.papers],
@@ -653,7 +778,7 @@ class CollectionVerificationReport:
 
 @runtime_checkable
 class EvidenceVerificationBackend(Protocol):
-    """Pluggable backend protocol (deterministic offline engine now; Gemini-assistable later)."""
+    """Pluggable backend protocol."""
 
     backend_name: str
 
@@ -666,7 +791,54 @@ class EvidenceVerificationBackend(Protocol):
 
 
 # ---------------------------------------------------------------------------
-# Evidence-Origin Classification & On-Demand Dataset Retrieval
+# Strict SHA-256 + Paper-ID Gated Dataset Profile Registry
+# ---------------------------------------------------------------------------
+
+class DatasetProfileRegistry:
+    """Loads optional dataset semantic profiles strictly gated by (paper_id, source_sha256)."""
+
+    def __init__(self, profiles: list[dict[str, Any]] | None = None) -> None:
+        self._index: dict[tuple[str, str, str | None], dict[str, Any]] = {}
+        for entry in profiles or []:
+            paper_id = entry.get("paper_id")
+            sha256 = entry.get("source_sha256")
+            worksheet = entry.get("worksheet_or_object")
+            if (
+                isinstance(paper_id, str)
+                and paper_id.strip()
+                and isinstance(sha256, str)
+                and len(sha256.strip()) == 64
+            ):
+                key = (paper_id.strip(), sha256.strip().lower(), worksheet)
+                self._index[key] = dict(entry)
+
+    @classmethod
+    def from_json_path(cls, path: Path) -> "DatasetProfileRegistry":
+        if not path.is_file():
+            return cls([])
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return cls([])
+        entries = payload.get("profiles", [])
+        return cls(entries if isinstance(entries, list) else [])
+
+    def lookup(
+        self, ds_ref: SearchableDatasetReference
+    ) -> dict[str, Any] | None:
+        """Returns a profile ONLY when paper_id, source_sha256, and worksheet match 100%."""
+        if not ds_ref.paper_id or not ds_ref.source_sha256:
+            return None
+        key = (
+            ds_ref.paper_id.strip(),
+            ds_ref.source_sha256.strip().lower(),
+            ds_ref.worksheet_or_object,
+        )
+        return self._index.get(key)
+
+
+# ---------------------------------------------------------------------------
+# Conservative Evidence-Origin Classification (Never Auto-Assigns Raw Data)
 # ---------------------------------------------------------------------------
 
 _MANIFEST_ORIGIN_MAP: dict[str, str] = {
@@ -690,41 +862,48 @@ _OBSERVATION_ID_COL_RE = re.compile(
     re.IGNORECASE,
 )
 
-_PRECOMPUTED_SUMMARY_COL_RE = re.compile(
-    r"(?:c_?statistic|ci95|p_?value|bonferroni|fdr|median_overall_survival|"
-    r"allele_frequency|passenger_probability|z[-_]?score|logistic\s+regression)",
-    re.IGNORECASE,
-)
-
 
 def load_manifest_origins(
     project_root: Path,
     manifest_csv_path: Path | None = None,
 ) -> dict[str, tuple[str, str]]:
-    """Loads ``relative_path -> (evidence_origin, basis)`` from ``sources.csv`` if present."""
-    manifest = manifest_csv_path or (
-        project_root / DEFAULT_PAPERS_REL_DIR / "sources.csv"
-    )
-    mapping: dict[str, tuple[str, str]] = {}
-    if not manifest.is_file():
-        return mapping
+    """Loads explicit ``relative_path -> (evidence_origin, basis)`` from a manifest CSV."""
+    candidates: list[Path] = []
+    if manifest_csv_path is not None:
+        candidates.append(
+            manifest_csv_path
+            if manifest_csv_path.is_absolute()
+            else (project_root / manifest_csv_path)
+        )
+    else:
+        candidates.append(project_root / "sources.csv")
+        candidates.append(project_root / DEFAULT_PAPERS_REL_DIR / "sources.csv")
 
-    papers_rel_prefix = DEFAULT_PAPERS_REL_DIR.as_posix()
+    manifest = next((p for p in candidates if p.is_file()), None)
+    if manifest is None:
+        return {}
+
+    manifest_dir = manifest.parent.resolve()
+    mapping: dict[str, tuple[str, str]] = {}
     try:
         with manifest.open("r", encoding="utf-8-sig", newline="") as handle:
             reader = csv.DictReader(handle)
             for row in reader:
-                rel_in_papers = (row.get("file") or "").strip().replace("\\", "/")
+                rel_entry = (row.get("file") or "").strip().replace("\\", "/")
                 mat_type = (row.get("material_type") or "").strip()
                 mat_lower = mat_type.lower()
-                if not rel_in_papers:
+                if not rel_entry or mat_lower not in _MANIFEST_ORIGIN_MAP:
                     continue
-                full_rel = f"{papers_rel_prefix}/{rel_in_papers}"
-                if mat_lower in _MANIFEST_ORIGIN_MAP:
-                    mapping[full_rel] = (
-                        _MANIFEST_ORIGIN_MAP[mat_lower],
-                        f"manifest_material_type:{mat_type}",
-                    )
+                target_abs = (manifest_dir / rel_entry).resolve()
+                try:
+                    rel_to_root = target_abs.relative_to(project_root.resolve()).as_posix()
+                except ValueError:
+                    rel_to_root = rel_entry
+                origin_val = _MANIFEST_ORIGIN_MAP[mat_lower]
+                mapping[rel_to_root] = (
+                    origin_val,
+                    f"manifest_material_type:{mat_type}",
+                )
     except OSError:
         return {}
 
@@ -734,50 +913,41 @@ def load_manifest_origins(
 def classify_dataset_origin(
     ds_ref: SearchableDatasetReference,
     manifest_origins: dict[str, tuple[str, str]],
+    gated_profile: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
-    """Classifies a structured tabular dataset into one of the 3 mandatory origin tiers."""
+    """Classifies structured evidence origin conservatively.
+
+    ``original_underlying_data`` is NEVER inferred heuristically from filenames
+    or column names; it requires an explicit manifest or SHA-256-gated profile.
+    """
     if ds_ref.source_file in manifest_origins:
         return manifest_origins[ds_ref.source_file]
 
-    fname_lower = Path(ds_ref.source_file).name.lower()
-    if any(
-        tok in fname_lower
-        for tok in ("raw_", "raw-", "trials", "observations", "primary_measurements")
-    ):
-        return (
-            ORIGIN_ORIGINAL_UNDERLYING_DATA,
-            "filename_indicates_raw_observations",
-        )
+    if gated_profile is not None:
+        prof_origin = gated_profile.get("evidence_origin")
+        if prof_origin in STRUCTURED_EVIDENCE_ORIGINS:
+            return prof_origin, f"gated_profile:{gated_profile.get('profile_id')}"
 
-    if any(
-        tok in fname_lower
-        for tok in ("table_", "figure_", "extract", "reported_")
-    ) and ds_ref.detected_format == "CSV" and not ds_ref.is_large_dataset:
+    fname_lower = Path(ds_ref.source_file).name.lower()
+    if (
+        any(tok in fname_lower for tok in ("table_", "figure_", "extract", "reported_"))
+        and ds_ref.detected_format == "CSV"
+        and not ds_ref.is_large_dataset
+    ):
         has_obs_id = any(_OBSERVATION_ID_COL_RE.search(c) for c in ds_ref.columns)
         if not has_obs_id:
             return (
                 ORIGIN_PUBLISHED_TABLE_OR_FIGURE,
-                "compact_summary_table_filename_and_schema",
+                "undeclared_compact_summary_table_default_published_extract",
             )
-
-    has_obs_id = any(_OBSERVATION_ID_COL_RE.search(c) for c in ds_ref.columns)
-    has_summary_stats = any(
-        _PRECOMPUTED_SUMMARY_COL_RE.search(c) for c in ds_ref.columns
-    )
-    if has_obs_id and not has_summary_stats:
-        return (
-            ORIGIN_ORIGINAL_UNDERLYING_DATA,
-            "observation_level_identifier_columns_without_summary_aggregates",
-        )
 
     return (
         ORIGIN_AUTHOR_PROCESSED_DATA,
-        "structured_workbook_or_processed_dataset_schema",
+        "origin_undeclared_default_author_processed",
     )
 
 
 def _is_footnote_row(row: TableRowRecord, columns: list[str]) -> bool:
-    """Detects trailing single-cell footnote rows (e.g., '*Coordinates refer to...')."""
     non_empty = [
         (col, val)
         for col, val in row.values.items()
@@ -790,8 +960,38 @@ def _is_footnote_row(row: TableRowRecord, columns: list[str]) -> bool:
     return False
 
 
+# Strict categorical binary indicator vocabularies (numeric "1"/"0" excluded!)
+_BINARY_POSITIVE_LABELS: frozenset[str] = frozenset(
+    {"present", "yes", "positive", "concordant", "detected", "true", "pass", "succeeded"}
+)
+_BINARY_NEGATIVE_LABELS: frozenset[str] = frozenset(
+    {
+        "not detected",
+        "absent",
+        "no",
+        "negative",
+        "discordant",
+        "undetected",
+        "false",
+        "fail",
+        "failed",
+        "none",
+        "na",
+        "n/a",
+    }
+)
+
+
+@dataclass
+class BinaryColumnStats:
+    """Streaming summary of genuine categorical binary columns in a sheet."""
+
+    total_rows: int
+    valid_binary_columns: dict[str, int]  # col_name -> positive_count
+
+
 class PaperEvidenceWorkspace:
-    """Per-paper lazy cache & on-demand row streamer avoiding redundant full-file loads."""
+    """Per-paper lazy cache & on-demand streamer."""
 
     def __init__(
         self,
@@ -799,28 +999,34 @@ class PaperEvidenceWorkspace:
         config: VerificationConfig,
         project_root: Path,
         manifest_origins: dict[str, tuple[str, str]],
+        profile_registry: DatasetProfileRegistry,
     ) -> None:
         self.paper_id = paper_claims.paper_id
         self.paper_claims = paper_claims
         self.config = config
         self.project_root = project_root
+        self.profile_registry = profile_registry
         self.dataset_refs: list[SearchableDatasetReference] = list(
             paper_claims.dataset_references
         )
         self.dataset_by_id: dict[str, SearchableDatasetReference] = {
             d.reference_id: d for d in self.dataset_refs
         }
+        self.profiles_by_id: dict[str, dict[str, Any] | None] = {
+            d.reference_id: profile_registry.lookup(d) for d in self.dataset_refs
+        }
         self.dataset_origins: dict[str, tuple[str, str]] = {
-            d.reference_id: classify_dataset_origin(d, manifest_origins)
+            d.reference_id: classify_dataset_origin(
+                d, manifest_origins, self.profiles_by_id[d.reference_id]
+            )
             for d in self.dataset_refs
         }
         self._small_table_cache: dict[str, list[TableRowRecord]] = {}
         self._rda_doc_cache: dict[str, dict[str, TableSheetContent]] = {}
-        self._concordance_stats_cache: dict[str, tuple[int, dict[str, int]]] = {}
+        self._binary_stats_cache: dict[str, BinaryColumnStats] = {}
         self._distinct_col_cache: dict[tuple[str, str], int] = {}
         self._sheet_head_cache: dict[str, list[TableRowRecord]] = {}
 
-        # Index correction claims and narrative claims separately
         self.correction_claims: list[ScientificClaim] = [
             c
             for c in paper_claims.claims
@@ -837,7 +1043,6 @@ class PaperEvidenceWorkspace:
     def iter_dataset_rows(
         self, ds_ref: SearchableDatasetReference
     ) -> list[TableRowRecord] | Any:
-        """Streams rows on demand for large tables; caches compact summary tables."""
         if ds_ref.reference_id in self._small_table_cache:
             return self._small_table_cache[ds_ref.reference_id]
 
@@ -865,7 +1070,9 @@ class PaperEvidenceWorkspace:
             if not ds_ref.is_large_dataset:
                 rows = [
                     r
-                    for r in iter_xlsx_sheet_rows(abs_path, ds_ref.worksheet_or_object)
+                    for r in iter_xlsx_sheet_rows(
+                        abs_path, ds_ref.worksheet_or_object
+                    )
                     if not _is_footnote_row(r, ds_ref.columns)
                 ]
                 if len(rows) <= self.config.max_cached_small_table_rows:
@@ -879,7 +1086,6 @@ class PaperEvidenceWorkspace:
 
         if fmt == "RDA":
             if ds_ref.source_file not in self._rda_doc_cache:
-                # Read RDA bounded for large tables unless specific small object
                 read_res = read_document(
                     abs_path,
                     config=ReaderConfig(
@@ -896,7 +1102,6 @@ class PaperEvidenceWorkspace:
             )
             return list(sheet_obj.rows) if sheet_obj is not None else []
 
-        # XLS or fallback via document_reader
         read_res = read_document(
             abs_path,
             config=ReaderConfig(
@@ -913,49 +1118,95 @@ class PaperEvidenceWorkspace:
                 or table.sheet_name == ds_ref.worksheet_or_object
             ):
                 rows = [
-                    r for r in table.rows if not _is_footnote_row(r, ds_ref.columns)
+                    r
+                    for r in table.rows
+                    if not _is_footnote_row(r, ds_ref.columns)
                 ]
                 if len(rows) <= self.config.max_cached_small_table_rows:
                     self._small_table_cache[ds_ref.reference_id] = rows
                 return rows
         return []
 
-    def peek_dataset_rows(
-        self, ds_ref: SearchableDatasetReference, limit: int = 5
+    def get_head_rows(
+        self, ds_ref: SearchableDatasetReference, limit: int = 25
     ) -> list[TableRowRecord]:
-        """Reads at most ``limit`` rows from a dataset without scanning the remainder."""
-        cache_key = f"{ds_ref.reference_id}::head::{limit}"
-        if cache_key in self._sheet_head_cache:
-            return self._sheet_head_cache[cache_key]
-        rows = list(itertools.islice(self.iter_dataset_rows(ds_ref), limit))
-        self._sheet_head_cache[cache_key] = rows
-        return rows
+        if ds_ref.reference_id not in self._sheet_head_cache:
+            self._sheet_head_cache[ds_ref.reference_id] = list(
+                itertools.islice(self.iter_dataset_rows(ds_ref), limit)
+            )
+        return self._sheet_head_cache[ds_ref.reference_id]
 
-    def get_concordance_counts(
+    def get_binary_column_stats(
         self, ds_ref: SearchableDatasetReference
-    ) -> tuple[int, dict[str, int]]:
-        """Streams a sheet once in O(1) memory to count rows and binary positive indicators."""
-        if ds_ref.reference_id in self._concordance_stats_cache:
-            return self._concordance_stats_cache[ds_ref.reference_id]
+    ) -> BinaryColumnStats:
+        """Streams a dataset once, accepting ONLY pure categorical binary columns (rejecting numeric 1/0)."""
+        if ds_ref.reference_id in self._binary_stats_cache:
+            return self._binary_stats_cache[ds_ref.reference_id]
+
+        profile = self.profiles_by_id.get(ds_ref.reference_id) or {}
+        prof_bin_cols = (
+            profile.get("roles", {}).get("binary_indicator_columns", {})
+            if isinstance(profile.get("roles"), dict)
+            else {}
+        )
 
         total_rows = 0
         pos_counts: dict[str, int] = {col: 0 for col in ds_ref.columns}
-        pos_labels = {"present", "yes", "true", "positive", "concordant", "1"}
+        non_empty_counts: dict[str, int] = {col: 0 for col in ds_ref.columns}
+        disqualified: set[str] = set()
+
         for row in self.iter_dataset_rows(ds_ref):
             total_rows += 1
             for col in ds_ref.columns:
-                val_s = str(row.values.get(col) or "").strip().lower()
-                if val_s in pos_labels:
-                    pos_counts[col] += 1
+                if col in disqualified:
+                    continue
+                raw_val = row.values.get(col)
+                if raw_val is None:
+                    continue
+                # Reject numeric types (int/float) unless actual Python bool
+                if isinstance(raw_val, (int, float)) and not isinstance(
+                    raw_val, bool
+                ):
+                    disqualified.add(col)
+                    continue
+                val_s = str(raw_val).strip().lower()
+                if not val_s:
+                    continue
+                non_empty_counts[col] += 1
 
-        res = (total_rows, pos_counts)
-        self._concordance_stats_cache[ds_ref.reference_id] = res
-        return res
+                if col in prof_bin_cols:
+                    pos_set = {
+                        s.lower()
+                        for s in prof_bin_cols[col].get("positive_values", [])
+                    }
+                    neg_set = {
+                        s.lower()
+                        for s in prof_bin_cols[col].get("negative_values", [])
+                    }
+                    if val_s in pos_set:
+                        pos_counts[col] += 1
+                    elif val_s not in neg_set:
+                        disqualified.add(col)
+                else:
+                    if val_s in _BINARY_POSITIVE_LABELS:
+                        pos_counts[col] += 1
+                    elif val_s not in _BINARY_NEGATIVE_LABELS:
+                        disqualified.add(col)
+
+        valid_cols = {
+            col: cnt
+            for col, cnt in pos_counts.items()
+            if col not in disqualified and non_empty_counts[col] > 0 and cnt > 0
+        }
+        stats = BinaryColumnStats(
+            total_rows=total_rows, valid_binary_columns=valid_cols
+        )
+        self._binary_stats_cache[ds_ref.reference_id] = stats
+        return stats
 
     def get_distinct_non_empty_count(
         self, ds_ref: SearchableDatasetReference, column_name: str
     ) -> int:
-        """Streams a single column once to count distinct non-empty values."""
         key = (ds_ref.reference_id, column_name)
         if key in self._distinct_col_cache:
             return self._distinct_col_cache[key]
@@ -998,7 +1249,7 @@ class PaperEvidenceWorkspace:
 
 
 # ---------------------------------------------------------------------------
-# Numeric, Rounding, Qualitative, and Atomic Decomposition Helpers
+# Quantitative Parsing, Assertion Coverage, and Atomic Decomposition
 # ---------------------------------------------------------------------------
 
 _NUMBER_TOKEN_RE = re.compile(
@@ -1006,7 +1257,12 @@ _NUMBER_TOKEN_RE = re.compile(
 )
 _FRACTION_STR_RE = re.compile(r"^\s*(\d+)\s*/\s*(\d+)\s*$")
 _CONCORDANCE_PROSE_RE = re.compile(
-    r"\b(?P<k>\d[\d,]*)\s*\(\s*(?P<pct>\d+(?:\.\d+)?)\s*%\s*\)\s+of\s+(?:these\s+|the\s+)?(?P<n>\d[\d,]*)\s+(?:cases|patients|samples|tumors|individuals|participants|trials)",
+    r"\b(?P<k>\d[\d,]*)\s*\(\s*(?P<pct>\d+(?:\.\d+)?)\s*%\s*\)\s+of\s+(?:these\s+|the\s+)?(?P<n>\d[\d,]*)\s+"
+    r"(?P<noun>[A-Za-z][A-Za-z_-]*)",
+    re.IGNORECASE,
+)
+_SUBJECT_COUNT_PROSE_RE = re.compile(
+    r"\b(?P<n>\d[\d,]*)\s+(?:individuals|subjects|donors|participants|patients)\b|\bn\s*=\s*(?P<n_eq>\d[\d,]*)\b",
     re.IGNORECASE,
 )
 _DIRECTION_INCREASE_RE = re.compile(
@@ -1025,23 +1281,100 @@ _SUPERLATIVE_MAX_RE = re.compile(
     r"\b(?:most\s+frequently\s+(?:altered|mutated)|highest\s+(?:sensitivity|accuracy|frequency|incidence|rate))\b",
     re.IGNORECASE,
 )
+
+# Running journal header prefix regex (syntactic only — never bans numeric values globally!)
+_JOURNAL_HEADER_PREFIX_RE = re.compile(
+    r"^.*?\b\d+\s*;\s*\d+\s+www\.[A-Za-z0-9.-]+\s+[A-Za-z]+\s+\d{1,2},\s*(?:19|20)\d{2}\s+\d+\s+",
+    re.IGNORECASE,
+)
+
+# Multi-panel caption boundary (e.g., "a, Phenotypic clustering... b, Progressive changes...")
+_PANEL_SPLIT_RE = re.compile(r"(?<=[.)])\s+(?=[b-h],\s+[A-Z])")
+
+# Trailing statistical test parenthetical (e.g., "(Z = 2.44, P = 0.014)")
+_TRAILING_STAT_TEST_RE = re.compile(
+    r"(?P<sep>\s*[\(;]\s*)(?P<stat>(?:[ZzTtFf\u03c7]|chi-square|log-rank)\s*=\s*[^.;)]+(?:,\s*[Pp]\s*[<=>]\s*[^.;)]+)?\)?\.?)\s*$"
+)
+
 _COORDINATE_SPLIT_RE = re.compile(
-    r"(?:;\s+|,\s+(?:and|whereas|while|but)\s+(?=(?:the\s+|in\s+|for\s+|among\s+|a\s+|an\s+|we\s+|relative\s+|median\s+|mean\s+|sensitivity\s+|specificity\s+|accuracy\s+|discrimination\s+|c\s+statistic|p\s*[<=>])))",
+    r"(?:;\s+|,\s+(?:and|whereas|while|but)\s+(?=(?:the\s+|in\s+|for\s+|among\s+|a\s+|an\s+|we\s+|relative\s+|median\s+|mean\s+|sensitivity\s+|specificity\s+|accuracy\s+|discrimination\s+|c\s+statistic|latency\s+|energy\s+|p\s*[<=>])))",
     re.IGNORECASE,
 )
 
 
+def _extract_evidential_numeric_tokens(clause: str) -> list[str]:
+    """Extracts quantitative tokens in ``clause`` that represent empirical claims.
+
+    Syntactically excludes ONLY:
+    - Running bibliographic header lines (e.g., ``vol;issue www... Month Day, Year Page``)
+    - Confidence-level labels (e.g., ``95%`` immediately preceding ``CI`` / ``confidence interval``)
+    - Artifact identifiers (``Table 2``, ``Figure 1B``, ``Fig. 2``, ``Table S7``, ``Eq. 3``)
+    - Mathematical base notation (``log2(...)``, ``log10(...)``)
+
+    Never excludes real domain quantities like ``20``, ``21``, ``359``, ``2008``, or ``95% accuracy``!
+    """
+    cleaned_clause = _JOURNAL_HEADER_PREFIX_RE.sub("", clause)
+
+    # Mask non-evidential syntactic spans with spaces of identical length
+    masked = cleaned_clause
+    non_evidential_patterns = (
+        r"\b(?:Extended\s+Data\s+|Supplementary\s+)?(?:Fig(?:ure)?s?|Tables?|Panels?|Eq(?:uation)?s?|Sections?)\.?\s*S?\d+[A-Za-z]?",
+        r"\b95%\s*(?:CI|confidence\s+intervals?)\b",
+        r"\blog(?:2|10)\s*\(",
+        r"\[\d+(?:\s*[,\u2013-]\s*\d+)*\]",
+    )
+    for pat in non_evidential_patterns:
+        masked = re.sub(
+            pat,
+            lambda m: " " * len(m.group(0)),
+            masked,
+            flags=re.IGNORECASE,
+        )
+
+    tokens: list[str] = []
+    for match in _NUMBER_TOKEN_RE.finditer(masked):
+        num_s = match.group(1).strip()
+        pct_s = match.group(2) or ""
+        # Check if immediately followed by "-year" / "-month" duration modifier vs pure count
+        end_pos = match.end()
+        tail = cleaned_clause[end_pos : end_pos + 10].lower()
+        if tail.startswith(("-year", " year")):
+            tokens.append(f"{num_s}-year")
+        else:
+            tokens.append(f"{num_s}{pct_s}")
+    return tokens
+
+
+def _token_matches_covered(ev_token: str, covered_tokens: list[str]) -> bool:
+    norm_ev = ev_token.replace(",", "").strip().lower()
+    ev_float = _to_float(norm_ev) if not norm_ev.endswith("-year") else None
+    for cov in covered_tokens:
+        norm_cov = str(cov).replace(",", "").strip().lower()
+        if norm_ev == norm_cov:
+            return True
+        if not norm_ev.endswith("-year") and not norm_cov.endswith("-year"):
+            # Match percentage state strictly (% vs non-%)
+            if norm_ev.endswith("%") == norm_cov.endswith("%"):
+                cov_float = _to_float(norm_cov)
+                if (
+                    ev_float is not None
+                    and cov_float is not None
+                    and abs(ev_float - cov_float) <= 1e-9
+                ):
+                    return True
+    return False
+
+
 def _decimal_places_and_half_ulp(raw_num_str: str) -> tuple[int, float]:
-    """Computes reported decimal places and half-ULP rounding tolerance."""
     cleaned = raw_num_str.strip().replace(",", "").rstrip("%")
     if "e" in cleaned.lower() or "\u00d710" in cleaned or "\u00d7 10" in cleaned:
-        try:
-            val = float(
-                cleaned.replace("×10", "e").replace("× 10", "e").replace("−", "-")
-            )
-            return 6, max(abs(val) * 0.01, 1e-30)
-        except ValueError:
-            return 2, 0.005
+        mantissa_match = re.match(r"^[+-]?(\d+(?:\.(\d+))?)", cleaned)
+        exp_val = _to_float(cleaned)
+        if mantissa_match and exp_val is not None and exp_val != 0.0:
+            dec = len(mantissa_match.group(2) or "")
+            order = math.floor(math.log10(abs(exp_val)))
+            return dec, 0.5 * (10.0 ** (order - dec)) + abs(exp_val) * 1e-9
+        return 6, 1e-9
     if "." in cleaned:
         decimals = len(cleaned.split(".", 1)[1])
         return decimals, 0.5 * (10.0 ** (-decimals)) + 1e-9
@@ -1075,7 +1408,11 @@ def _normalize_artifact_token(label: str | None) -> str:
         return ""
     s = label.lower().replace("_", " ").replace(".", " ")
     s = re.sub(r"\bfig(?:ure)?s?\b", "figure", s)
-    s = re.sub(r"\bsupplementary\s+table\s+0*(\d+[a-z]?)\b", r"supplementary table \1", s)
+    s = re.sub(
+        r"\bsupplementary\s+table\s+0*(\d+[a-z]?)\b",
+        r"supplementary table \1",
+        s,
+    )
     s = re.sub(r"\btable\s+s0*(\d+[a-z]?)\b", r"table s\1", s)
     s = re.sub(r"\b(table|figure)\s+0*(\d+[a-z]?)\b", r"\1 \2", s)
     return " ".join(s.split())
@@ -1088,36 +1425,28 @@ def _artifacts_match(ref_a: str | None, ref_b: str | None) -> bool:
         return False
     if na == nb:
         return True
-    # Match "figure 1" <-> "figure 1b" or "table s2" <-> "supplementary table 2"
     na_alt = na.replace("supplementary table ", "table s")
     nb_alt = nb.replace("supplementary table ", "table s")
     if na_alt == nb_alt:
         return True
     if na_alt.startswith(nb_alt) or nb_alt.startswith(na_alt):
-        tail = na_alt[len(nb_alt) :] if len(na_alt) > len(nb_alt) else nb_alt[len(na_alt) :]
+        tail = (
+            na_alt[len(nb_alt) :]
+            if len(na_alt) > len(nb_alt)
+            else nb_alt[len(na_alt) :]
+        )
         if len(tail) == 1 and tail.isalpha():
             return True
     return False
 
 
-def decompose_claim_into_atomic_units(claim: ScientificClaim) -> list[AtomicClaimUnit]:
-    """Splits compound prose assertions into independently testable atomic units."""
+def decompose_claim_into_atomic_units(
+    claim: ScientificClaim,
+) -> list[AtomicClaimUnit]:
+    """Splits compound prose, multi-panel captions, and trailing stat tests into atomic units."""
     text = claim.verbatim_text
     if claim.provenance.section in (SECTION_TABULAR_DATA, SECTION_CORRECTION):
-        modality = (
-            "quantitative"
-            if _NUMBER_TOKEN_RE.search(text)
-            else "qualitative"
-        )
-        return [
-            AtomicClaimUnit(
-                unit_id=f"{claim.claim_id}::U01",
-                parent_claim_id=claim.claim_id,
-                verbatim_clause=text,
-                parent_relative_char_span=(0, len(text)),
-                assertion_modality=modality,
-            )
-        ]
+        return [_make_atomic_unit(claim.claim_id, 1, text, 0, len(text))]
 
     if claim.category in (CATEGORY_HYPOTHESIS, CATEGORY_INTERPRETATION):
         return [
@@ -1130,70 +1459,61 @@ def decompose_claim_into_atomic_units(claim: ScientificClaim) -> list[AtomicClai
             )
         ]
 
-    # Split on clear top-level clause boundaries outside parentheses
-    split_points: list[tuple[int, int]] = []
-    paren_depth = 0
-    for idx, ch in enumerate(text):
-        if ch in "([":
-            paren_depth += 1
-        elif ch in ")]" and paren_depth > 0:
-            paren_depth -= 1
+    # Step 1: Split multi-panel captions (e.g., "a, ... b, ...")
+    panel_spans: list[tuple[int, int]] = []
+    cursor = 0
+    for pm in _PANEL_SPLIT_RE.finditer(text):
+        panel_spans.append((cursor, pm.start()))
+        cursor = pm.end()
+    panel_spans.append((cursor, len(text)))
 
-    for match in _COORDINATE_SPLIT_RE.finditer(text):
-        m_start, m_end = match.span()
-        # Check parenthesis depth at split point
-        depth = sum(1 for c in text[:m_start] if c in "([") - sum(
-            1 for c in text[:m_start] if c in ")]"
-        )
-        if depth == 0 and m_start >= 25 and (len(text) - m_end) >= 25:
-            split_points.append((m_start, m_end))
+    # Step 2: Within each span, split top-level coordinate clauses and trailing stat tests
+    raw_spans: list[tuple[int, int]] = []
+    for p_start, p_end in panel_spans:
+        sub = text[p_start:p_end]
 
-    if not split_points:
-        has_num = bool(_NUMBER_TOKEN_RE.search(text))
-        has_qual = bool(
-            _DIRECTION_INCREASE_RE.search(text)
-            or _DIRECTION_DECREASE_RE.search(text)
-            or _DIRECTION_NULL_RE.search(text)
-            or _SUPERLATIVE_MAX_RE.search(text)
-        )
-        mod = (
-            "mixed"
-            if (has_num and has_qual)
-            else "quantitative"
-            if has_num
-            else "qualitative"
-            if has_qual
-            else "non_empirical"
-        )
-        return [
-            AtomicClaimUnit(
-                unit_id=f"{claim.claim_id}::U01",
-                parent_claim_id=claim.claim_id,
-                verbatim_clause=text,
-                parent_relative_char_span=(0, len(text)),
-                assertion_modality=mod,
+        # Check trailing statistical test parenthetical e.g. "(Z = 2.44, P = 0.014)"
+        stat_m = _TRAILING_STAT_TEST_RE.search(sub)
+        stat_tail_span: tuple[int, int] | None = None
+        active_end = len(sub)
+        if stat_m and stat_m.start() >= 25:
+            active_end = stat_m.start()
+            stat_tail_span = (
+                p_start + stat_m.start("stat"),
+                p_start + stat_m.end("stat"),
             )
-        ]
+
+        active_sub = sub[:active_end]
+        local_cursor = 0
+        for cm in _COORDINATE_SPLIT_RE.finditer(active_sub):
+            m_start, m_end = cm.span()
+            depth = sum(1 for c in active_sub[:m_start] if c in "([") - sum(
+                1 for c in active_sub[:m_start] if c in ")]"
+            )
+            if depth == 0 and (m_start - local_cursor) >= 20 and (len(active_sub) - m_end) >= 18:
+                raw_spans.append((p_start + local_cursor, p_start + m_start))
+                local_cursor = m_end
+
+        if local_cursor < len(active_sub):
+            raw_spans.append((p_start + local_cursor, p_start + len(active_sub)))
+
+        if stat_tail_span is not None:
+            raw_spans.append(stat_tail_span)
 
     units: list[AtomicClaimUnit] = []
-    cursor = 0
-    for idx, (sp_start, sp_end) in enumerate(split_points, start=1):
-        clause = text[cursor:sp_start]
-        if clause.strip():
+    for s_idx, e_idx in raw_spans:
+        while s_idx < e_idx and text[s_idx].isspace():
+            s_idx += 1
+        while e_idx > s_idx and text[e_idx - 1].isspace():
+            e_idx -= 1
+        if e_idx > s_idx:
             units.append(
-                _make_atomic_unit(claim.claim_id, len(units) + 1, clause, cursor, sp_start)
+                _make_atomic_unit(
+                    claim.claim_id, len(units) + 1, text[s_idx:e_idx], s_idx, e_idx
+                )
             )
-        cursor = sp_end
-    if cursor < len(text) and text[cursor:].strip():
-        units.append(
-            _make_atomic_unit(
-                claim.claim_id, len(units) + 1, text[cursor:], cursor, len(text)
-            )
-        )
 
-    return units if units else [
-        _make_atomic_unit(claim.claim_id, 1, text, 0, len(text))
-    ]
+    return units if units else [_make_atomic_unit(claim.claim_id, 1, text, 0, len(text))]
 
 
 def _make_atomic_unit(
@@ -1203,7 +1523,7 @@ def _make_atomic_unit(
     start: int,
     end: int,
 ) -> AtomicClaimUnit:
-    has_num = bool(_NUMBER_TOKEN_RE.search(clause))
+    has_num = bool(_extract_evidential_numeric_tokens(clause))
     has_qual = bool(
         _DIRECTION_INCREASE_RE.search(clause)
         or _DIRECTION_DECREASE_RE.search(clause)
@@ -1231,6 +1551,7 @@ def _make_atomic_unit(
 def _build_confidence(
     *,
     verdict: str,
+    independence: str,
     evidence_list: list[EvidenceProvenance],
     evidence_strength: str,
     execution_status: str,
@@ -1238,11 +1559,11 @@ def _build_confidence(
     extra_rationale: list[str] | None = None,
     extra_limits: list[str] | None = None,
 ) -> ConfidenceAssessment:
-    """Computes explainable categorical confidence ('high' | 'moderate' | 'low')."""
     structured_origins = [
         ev.evidence_origin
         for ev in evidence_list
-        if ev.source_type in (SOURCE_TYPE_STRUCTURED_EVIDENCE, SOURCE_TYPE_CORRECTION_NOTICE)
+        if ev.source_type
+        in (SOURCE_TYPE_STRUCTURED_EVIDENCE, SOURCE_TYPE_CORRECTION_NOTICE)
         and ev.evidence_origin is not None
     ]
     highest_origin = (
@@ -1255,7 +1576,9 @@ def _build_confidence(
     limits = list(extra_limits or [])
 
     if has_ocr_or_ambiguity:
-        limits.append("Residual text/OCR or denominator ambiguity reduces confidence to low.")
+        limits.append(
+            "Residual text/OCR or column/denominator ambiguity limits confidence to low."
+        )
         return ConfidenceAssessment(
             level=CONFIDENCE_LOW,
             highest_evidence_origin=highest_origin,
@@ -1265,11 +1588,26 @@ def _build_confidence(
             limiting_factors=limits,
         )
 
+    if verdict == VERDICT_VERIFIED and independence == INDEPENDENCE_INTERNAL_CONSISTENCY:
+        rationale.append("Internal mathematical relation within table verified.")
+        limits.append(
+            "Capped at moderate: internal table consistency only, not independent-source verification."
+        )
+        return ConfidenceAssessment(
+            level=CONFIDENCE_MODERATE,
+            highest_evidence_origin=highest_origin,
+            evidence_strength=evidence_strength,
+            execution_status=execution_status,
+            rationale_factors=rationale,
+            limiting_factors=limits,
+        )
+
     if verdict in (VERDICT_VERIFIED, VERDICT_CONTRADICTED):
-        if highest_origin in (
-            ORIGIN_ORIGINAL_UNDERLYING_DATA,
-            ORIGIN_AUTHOR_PROCESSED_DATA,
-        ) and execution_status == EXEC_EXECUTED_ON_DATA:
+        if (
+            highest_origin
+            in (ORIGIN_ORIGINAL_UNDERLYING_DATA, ORIGIN_AUTHOR_PROCESSED_DATA)
+            and execution_status == EXEC_EXECUTED_ON_DATA
+        ):
             rationale.append(
                 f"Direct computation executed against {highest_origin}."
             )
@@ -1277,23 +1615,29 @@ def _build_confidence(
         elif any(
             ev.source_type == SOURCE_TYPE_CORRECTION_NOTICE for ev in evidence_list
         ):
-            rationale.append("Explicit published journal/author correction notice matched.")
-            level = CONFIDENCE_MODERATE if verdict == VERDICT_VERIFIED else CONFIDENCE_HIGH
+            rationale.append(
+                "Explicit published journal/author correction notice matched."
+            )
+            level = (
+                CONFIDENCE_MODERATE
+                if verdict == VERDICT_VERIFIED
+                else CONFIDENCE_HIGH
+            )
         else:
             rationale.append(
-                "Consistent with published_table_or_figure_extract."
+                "Cross-checked against published_table_or_figure_extract."
             )
             limits.append(
-                "Capped at moderate: checked against published table/figure extract rather than raw primary data."
+                "Capped at moderate: checked against published table/figure extract rather than primary raw data."
             )
             level = CONFIDENCE_MODERATE
     else:
-        # Cannot be assessed
-        if evidence_strength == EVIDENCE_NONE and execution_status == EXEC_NOT_EXECUTED:
-            if any("prose" in r.lower() for r in rationale):
-                level = CONFIDENCE_LOW
-            else:
-                level = CONFIDENCE_MODERATE
+        if (
+            evidence_strength == EVIDENCE_NONE
+            and execution_status == EXEC_NOT_EXECUTED
+            and any("prose" in r.lower() for r in rationale)
+        ):
+            level = CONFIDENCE_LOW
         else:
             level = CONFIDENCE_MODERATE
 
@@ -1308,11 +1652,11 @@ def _build_confidence(
 
 
 # ---------------------------------------------------------------------------
-# Deterministic Verification Engine
+# Deterministic Verification Engine (Zero Hardcoded Starter-Paper Cues)
 # ---------------------------------------------------------------------------
 
 class DeterministicVerificationBackend:
-    """Offline, deterministic scientific evidence verification engine."""
+    """Offline, domain-general scientific evidence verification engine."""
 
     backend_name: str = "deterministic_v1"
 
@@ -1325,20 +1669,31 @@ class DeterministicVerificationBackend:
         manifest_origins = load_manifest_origins(
             project_root, config.manifest_csv_path
         )
+        if config.enable_dataset_profiles:
+            prof_path = config.profiles_json_path or (
+                DEFAULT_PROJECT_ROOT / DEFAULT_PROFILES_REL_PATH
+            )
+            profile_registry = DatasetProfileRegistry.from_json_path(prof_path)
+        else:
+            profile_registry = DatasetProfileRegistry([])
+
         workspace = PaperEvidenceWorkspace(
             paper_claims=paper_claims,
             config=config,
             project_root=project_root,
             manifest_origins=manifest_origins,
+            profile_registry=profile_registry,
         )
 
         report = PaperVerificationReport(
             paper_id=paper_claims.paper_id,
             dataset_origins={
                 ds.source_file
-                + (f"::{ds.worksheet_or_object}" if ds.worksheet_or_object else ""): workspace.dataset_origins[
-                    ds.reference_id
-                ][0]
+                + (
+                    f"::{ds.worksheet_or_object}"
+                    if ds.worksheet_or_object
+                    else ""
+                ): workspace.dataset_origins[ds.reference_id][0]
                 for ds in workspace.dataset_refs
             },
         )
@@ -1356,41 +1711,37 @@ class DeterministicVerificationBackend:
         workspace: PaperEvidenceWorkspace,
         config: VerificationConfig,
     ) -> ClaimVerificationResult:
-        # 1. Tabular summary row claims: run multi-column mathematical & cross-dataset audit
         if claim.provenance.section == SECTION_TABULAR_DATA:
-            unit = decompose_claim_into_atomic_units(claim)[0]
-            atomic_res, unavailable = self._verify_tabular_row_claim(
-                claim, unit, workspace, config
+            atomic_list, unavailable = self._verify_tabular_row_claim(
+                claim, workspace, config
             )
-            return self._wrap_single_or_multi_atomic(
-                claim, [atomic_res], unavailable
-            )
+            return self._rollup_parent_result(claim, atomic_list, unavailable)
 
-        # 2. Published correction notice claims
         if (
             claim.provenance.document_role == "correction"
             or claim.provenance.section == SECTION_CORRECTION
         ):
             unit = decompose_claim_into_atomic_units(claim)[0]
-            atomic_res = self._verify_correction_claim(claim, unit, workspace)
-            return self._wrap_single_or_multi_atomic(claim, [atomic_res], [])
+            atomic_res = self._verify_correction_claim(claim, unit)
+            return self._rollup_parent_result(claim, [atomic_res], [])
 
-        # 3. Pure interpretations or hypotheses
         if claim.category in (CATEGORY_HYPOTHESIS, CATEGORY_INTERPRETATION):
             unit = decompose_claim_into_atomic_units(claim)[0]
             conf = _build_confidence(
                 verdict=VERDICT_CANNOT_BE_ASSESSED,
+                independence=INDEPENDENCE_NONE,
                 evidence_list=[],
                 evidence_strength=EVIDENCE_NONE,
                 execution_status=EXEC_NOT_EXECUTED,
                 extra_rationale=[
-                    f"Claim is classified as '{claim.category}', representing conceptual reasoning rather than a directly testable empirical measurement."
+                    f"Claim is classified as '{claim.category}', representing conceptual reasoning rather than an empirical measurement."
                 ],
             )
             atomic_res = AtomicVerificationResult(
                 unit=unit,
                 verdict=VERDICT_CANNOT_BE_ASSESSED,
                 verification_scope=SCOPE_UNVERIFIED,
+                independence=INDEPENDENCE_NONE,
                 evidence_strength=EVIDENCE_NONE,
                 assessment_gap_reason=GAP_NON_EMPIRICAL_CLAIM,
                 confidence=conf,
@@ -1399,55 +1750,59 @@ class DeterministicVerificationBackend:
                     "by tabular data lookup alone."
                 ),
             )
-            return self._wrap_single_or_multi_atomic(claim, [atomic_res], [])
+            return self._rollup_parent_result(claim, [atomic_res], [])
 
-        # 4. Decompose prose/caption claim into atomic units and verify each independently
         units = decompose_claim_into_atomic_units(claim)
         atomic_results: list[AtomicVerificationResult] = []
         unavailable_all: list[str] = []
 
         for unit in units:
-            a_res, unavail = self._verify_prose_atomic_unit(
+            unit_outcomes, unavail = self._verify_prose_atomic_unit(
                 claim, unit, workspace, config
             )
-            atomic_results.append(a_res)
+            atomic_results.extend(unit_outcomes)
             for item in unavail:
                 if item not in unavailable_all:
                     unavailable_all.append(item)
 
-        return self._wrap_single_or_multi_atomic(
-            claim, atomic_results, unavailable_all
-        )
+        # Re-number split atomic unit IDs sequentially if assertion-coverage split occurred
+        for idx, a_res in enumerate(atomic_results, start=1):
+            a_res.unit.unit_id = f"{claim.claim_id}::U{idx:02d}"
+
+        return self._rollup_parent_result(claim, atomic_results, unavailable_all)
 
     # ------------------------------------------------------------------
-    # Tabular Row Internal Consistency & Cross-Dataset Verification
+    # Tabular Summary Row Verification (Separating Internal vs Independent)
     # ------------------------------------------------------------------
     def _verify_tabular_row_claim(
         self,
         claim: ScientificClaim,
-        unit: AtomicClaimUnit,
         workspace: PaperEvidenceWorkspace,
         config: VerificationConfig,
-    ) -> tuple[AtomicVerificationResult, list[str]]:
+    ) -> tuple[list[AtomicVerificationResult], list[str]]:
+        base_unit = decompose_claim_into_atomic_units(claim)[0]
         ds_id = claim.provenance.dataset_reference_id
         ds_ref = workspace.dataset_by_id.get(ds_id or "")
         if ds_ref is None:
             conf = _build_confidence(
                 verdict=VERDICT_CANNOT_BE_ASSESSED,
+                independence=INDEPENDENCE_NONE,
                 evidence_list=[],
                 evidence_strength=EVIDENCE_NONE,
                 execution_status=EXEC_NOT_EXECUTED,
             )
             return (
-                AtomicVerificationResult(
-                    unit=unit,
-                    verdict=VERDICT_CANNOT_BE_ASSESSED,
-                    verification_scope=SCOPE_UNVERIFIED,
-                    evidence_strength=EVIDENCE_NONE,
-                    assessment_gap_reason=GAP_MISSING_UNDERLYING_DATA,
-                    confidence=conf,
-                    reasoning="Dataset reference for tabular row could not be resolved.",
-                ),
+                [
+                    AtomicVerificationResult(
+                        unit=base_unit,
+                        verdict=VERDICT_CANNOT_BE_ASSESSED,
+                        verification_scope=SCOPE_UNVERIFIED,
+                        evidence_strength=EVIDENCE_NONE,
+                        assessment_gap_reason=GAP_MISSING_UNDERLYING_DATA,
+                        confidence=conf,
+                        reasoning="Dataset reference for tabular row could not be resolved.",
+                    )
+                ],
                 [],
             )
 
@@ -1459,745 +1814,772 @@ class DeterministicVerificationBackend:
         if target_row is None:
             conf = _build_confidence(
                 verdict=VERDICT_CANNOT_BE_ASSESSED,
+                independence=INDEPENDENCE_NONE,
                 evidence_list=[],
                 evidence_strength=EVIDENCE_NONE,
                 execution_status=EXEC_NOT_EXECUTED,
             )
             return (
-                AtomicVerificationResult(
-                    unit=unit,
-                    verdict=VERDICT_CANNOT_BE_ASSESSED,
-                    verification_scope=SCOPE_UNVERIFIED,
-                    evidence_strength=EVIDENCE_NONE,
-                    assessment_gap_reason=GAP_MISSING_UNDERLYING_DATA,
-                    confidence=conf,
-                    reasoning="Target row number not found in dataset.",
-                ),
+                [
+                    AtomicVerificationResult(
+                        unit=base_unit,
+                        verdict=VERDICT_CANNOT_BE_ASSESSED,
+                        verification_scope=SCOPE_UNVERIFIED,
+                        evidence_strength=EVIDENCE_NONE,
+                        assessment_gap_reason=GAP_MISSING_UNDERLYING_DATA,
+                        confidence=conf,
+                        reasoning="Target row number not found in dataset.",
+                    )
+                ],
                 [],
             )
 
-        checks: list[VerificationCheckRecord] = []
-        evidence_items: list[EvidenceProvenance] = []
-        limitations: list[str] = []
-        unavailable: list[str] = []
+        profile = workspace.profiles_by_id.get(ds_ref.reference_id) or {}
+        roles = profile.get("roles", {}) if isinstance(profile.get("roles"), dict) else {}
         vals = target_row.values
 
-        # Check A: Fraction k/N vs Percentage columns (e.g., Parsons Table 2: 37/105 -> 35%)
-        for col_name, cell_val in vals.items():
-            if cell_val is None:
-                continue
-            frac_m = _FRACTION_STR_RE.match(str(cell_val))
-            if frac_m:
-                k_int = int(frac_m.group(1))
-                n_int = int(frac_m.group(2))
-                prefix = col_name.replace("_tumor_count", "").replace("_count", "")
-                pct_col = next(
-                    (
-                        c
-                        for c in ds_ref.columns
-                        if c.startswith(prefix) and ("pct" in c or "percent" in c)
-                    ),
-                    None,
-                )
-                if pct_col and n_int > 0 and vals.get(pct_col) is not None:
-                    stated_pct = _to_float(vals[pct_col])
-                    if stated_pct is not None:
-                        computed_pct = (k_int / n_int) * 100.0
-                        _, tol = _decimal_places_and_half_ulp(str(vals[pct_col]))
-                        passed = abs(computed_pct - stated_pct) <= tol
-                        checks.append(
-                            VerificationCheckRecord(
-                                check_id=f"{unit.unit_id}::CHK-{len(checks)+1:02d}",
-                                modality="quantitative",
-                                check_type="fraction_to_percentage",
-                                procedure_executed=True,
-                                claimed_expression=f"{col_name}={k_int}/{n_int} -> {pct_col}={stated_pct}%",
-                                observed_or_computed_value=round(computed_pct, 4),
-                                formula_or_rule=f"abs(({k_int}/{n_int})*100 - {stated_pct}) <= {round(tol, 4)}",
-                                passed=passed,
-                                discrepancy_category=(
-                                    DISCREPANCY_NONE
-                                    if passed
-                                    else DISCREPANCY_PUBLISHED_REPORTING
-                                ),
-                                statistical_context={
-                                    "numerator": k_int,
-                                    "denominator": n_int,
-                                    "rounding_tolerance": round(tol, 6),
-                                },
-                                explanation=(
-                                    f"Computed {k_int}/{n_int} = {computed_pct:.2f}% vs reported {stated_pct}%."
-                                ),
-                            )
-                        )
+        independent_checks: list[VerificationCheckRecord] = []
+        independent_evidence: list[EvidenceProvenance] = []
+        internal_checks: list[VerificationCheckRecord] = []
+        assumptions: list[str] = list(profile.get("assumption_notes", []))
+        limitations: list[str] = []
+        unavailable: list[str] = []
+        independently_verified_cols: set[str] = set()
+        internally_checked_cols: set[str] = set()
 
-        # Cross-check Parsons Table 2 discovery-screen (/22) counts against ParsonsGBM08.rda!
-        gene_val = str(vals.get("gene") or "").strip()
-        if gene_val:
-            rda_ref = next(
+        # 1. Generic or profile-declared Fraction (k/N) -> Percentage (%) internal checks
+        frac_pairs: list[tuple[str, str]] = []
+        if "fraction_percentage_pairs" in roles:
+            frac_pairs = [
+                (pair[0], pair[1])
+                for pair in roles["fraction_percentage_pairs"]
+                if len(pair) == 2
+            ]
+        else:
+            for col_name, cell_val in vals.items():
+                if cell_val is not None and _FRACTION_STR_RE.match(str(cell_val)):
+                    stem = re.sub(r"_(?:tumor_)?count$", "", col_name)
+                    pct_col = next(
+                        (
+                            c
+                            for c in ds_ref.columns
+                            if c != col_name
+                            and c.startswith(stem)
+                            and ("pct" in c.lower() or "percent" in c.lower())
+                        ),
+                        None,
+                    )
+                    if pct_col:
+                        frac_pairs.append((col_name, pct_col))
+
+        for frac_col, pct_col in frac_pairs:
+            fm = _FRACTION_STR_RE.match(str(vals.get(frac_col) or ""))
+            stated_pct = _to_float(vals.get(pct_col))
+            if fm and stated_pct is not None:
+                k_int, n_int = int(fm.group(1)), int(fm.group(2))
+                if n_int > 0:
+                    computed_pct = (k_int / n_int) * 100.0
+                    _, tol = _decimal_places_and_half_ulp(str(vals.get(pct_col)))
+                    passed = abs(computed_pct - stated_pct) <= tol
+                    internally_checked_cols.update({frac_col, pct_col})
+                    internal_checks.append(
+                        VerificationCheckRecord(
+                            check_id=f"{claim.claim_id}::INT-{len(internal_checks)+1:02d}",
+                            modality="quantitative",
+                            check_type="fraction_to_percentage",
+                            procedure_executed=True,
+                            claimed_expression=f"{frac_col}={k_int}/{n_int} -> {pct_col}={stated_pct}%",
+                            observed_or_computed_value=round(computed_pct, 4),
+                            formula_or_rule=f"abs(({k_int}/{n_int})*100 - {stated_pct}) <= {round(tol, 4)}",
+                            passed=passed,
+                            discrepancy_category=(
+                                DISCREPANCY_NONE
+                                if passed
+                                else DISCREPANCY_PUBLISHED_REPORTING
+                            ),
+                            independence=INDEPENDENCE_INTERNAL_CONSISTENCY,
+                            statistical_context={
+                                "numerator": k_int,
+                                "denominator": n_int,
+                                "rounding_tolerance": round(tol, 6),
+                            },
+                            explanation=f"Internal ratio check: {k_int}/{n_int} = {computed_pct:.2f}% vs {stated_pct}%.",
+                        )
+                    )
+
+        # 2. Declarative Cross-Dataset Count Verification (strictly profile-driven, zero hardcoded paper literals)
+        entity_col = roles.get("entity_column")
+        entity_val = str(vals.get(entity_col) or "").strip() if entity_col else ""
+        for link in roles.get("cross_dataset_count_links", []):
+            target_sha = str(link.get("target_sha256") or "").lower()
+            target_ws = link.get("target_worksheet_or_object")
+            companion_ref = next(
                 (
                     d
                     for d in workspace.dataset_refs
-                    if d.detected_format == "RDA"
-                    and d.worksheet_or_object == "GeneAlterGBM"
+                    if (d.source_sha256 or "").lower() == target_sha
+                    and d.worksheet_or_object == target_ws
                 ),
                 None,
             )
-            if rda_ref is not None:
-                rda_rows = list(workspace.iter_dataset_rows(rda_ref))
-                gene_matches = [
-                    r
-                    for r in rda_rows
-                    if str(r.values.get("Gene") or "") == gene_val
-                    or str(r.values.get("Gene") or "").startswith(f"{gene_val}@@")
-                ]
-                type_map = {
-                    "point_mutation_tumor_count": "Mut",
-                    "amplification_tumor_count": "Amp",
-                    "deletion_tumor_count": "Del",
-                }
-                matched_rda_row_nums = [r.row_number for r in gene_matches]
-                cross_checked_cols: list[str] = []
-                for csv_col, rda_type in type_map.items():
-                    raw_frac = str(vals.get(csv_col) or "")
-                    fm = _FRACTION_STR_RE.match(raw_frac)
-                    if fm and int(fm.group(2)) == 22:
-                        claimed_k = int(fm.group(1))
-                        observed_k = len(
-                            {
-                                str(r.values.get("Sample"))
-                                for r in gene_matches
-                                if str(r.values.get("Type")) == rda_type
-                            }
-                        )
-                        passed = claimed_k == observed_k
-                        cross_checked_cols.append(csv_col)
-                        checks.append(
-                            VerificationCheckRecord(
-                                check_id=f"{unit.unit_id}::CHK-{len(checks)+1:02d}",
-                                modality="quantitative",
-                                check_type="cross_dataset_discovery_screen_count",
-                                procedure_executed=True,
-                                claimed_expression=f"{gene_val} {csv_col}={claimed_k}/22",
-                                observed_or_computed_value=observed_k,
-                                formula_or_rule=f"count_distinct(Sample where Gene^='{gene_val}' and Type='{rda_type}') == {claimed_k}",
-                                passed=passed,
-                                discrepancy_category=(
-                                    DISCREPANCY_NONE
-                                    if passed
-                                    else DISCREPANCY_SOURCE_DATA
-                                ),
-                                statistical_context={
-                                    "denominator": 22,
-                                    "group_definition": "Discovery Screen (22 tumors in GeneAlterGBM)",
-                                },
-                                explanation=(
-                                    f"Cross-checked {gene_val} {rda_type} count against Bioconductor "
-                                    f"ParsonsGBM08.rda (GeneAlterGBM): observed {observed_k}, reported {claimed_k}."
-                                ),
-                            )
-                        )
-                    elif fm and int(fm.group(2)) == 105:
-                        limitations.append(
-                            f"{csv_col} uses Discovery+Prevalence denominator (n=105), whereas "
-                            "ParsonsGBM08.rda GeneAlterGBM contains only Discovery Screen (n=22) samples."
-                        )
-                if cross_checked_cols:
-                    evidence_items.append(
-                        workspace.build_evidence_provenance(
-                            rda_ref,
-                            row_numbers=matched_rda_row_nums[:20],
-                            columns_used=["Gene", "Type", "Sample", "Screen"],
-                            snapshot=f"GeneAlterGBM rows matching {gene_val}: {len(gene_matches)} events",
-                        )
-                    )
+            if companion_ref is None or not entity_val:
+                continue
 
-        # Check B: Confidence Interval ordering (lower <= estimate <= upper)
-        for prefix in ("_without_score", "_with_score", ""):
-            est_col = next(
-                (
-                    c
-                    for c in ds_ref.columns
-                    if c in (f"c_statistic{prefix}", "estimate", "odds_ratio", "hazard_ratio")
-                ),
-                None,
-            )
-            low_col = next(
-                (c for c in ds_ref.columns if "lower" in c.lower() and c.endswith(prefix)),
-                None,
-            )
-            high_col = next(
-                (c for c in ds_ref.columns if "upper" in c.lower() and c.endswith(prefix)),
-                None,
-            )
-            if est_col and low_col and high_col:
-                est_v = _to_float(vals.get(est_col))
-                low_v = _to_float(vals.get(low_col))
-                high_v = _to_float(vals.get(high_col))
-                if est_v is not None and low_v is not None and high_v is not None:
-                    passed = (low_v <= est_v <= high_v) and (0.0 <= est_v <= 1.0 if "c_statistic" in est_col else True)
-                    checks.append(
+            comp_rows = list(workspace.iter_dataset_rows(companion_ref))
+            t_ent_col = link["target_entity_column"]
+            delim = link.get("target_entity_delimiter")
+            t_type_col = link["target_type_column"]
+            t_sample_col = link["target_sample_column"]
+            req_denom = int(link["required_denominator"])
+
+            matching_events = []
+            for r in comp_rows:
+                raw_ent = str(r.values.get(t_ent_col) or "")
+                base_ent = raw_ent.split(delim, 1)[0] if delim else raw_ent
+                if base_ent == entity_val:
+                    matching_events.append(r)
+
+            matched_cols_here: list[str] = []
+            for src_col, evt_code in link.get("column_event_map", {}).items():
+                fm = _FRACTION_STR_RE.match(str(vals.get(src_col) or ""))
+                if not fm:
+                    continue
+                claimed_k, denom = int(fm.group(1)), int(fm.group(2))
+                if denom == req_denom:
+                    observed_k = len(
+                        {
+                            str(r.values.get(t_sample_col))
+                            for r in matching_events
+                            if str(r.values.get(t_type_col)) == evt_code
+                        }
+                    )
+                    passed = observed_k == claimed_k
+                    matched_cols_here.append(src_col)
+                    if passed:
+                        independently_verified_cols.add(src_col)
+                    independent_checks.append(
                         VerificationCheckRecord(
-                            check_id=f"{unit.unit_id}::CHK-{len(checks)+1:02d}",
+                            check_id=f"{claim.claim_id}::IND-{len(independent_checks)+1:02d}",
                             modality="quantitative",
-                            check_type="confidence_interval_consistency",
+                            check_type="cross_dataset_event_count",
                             procedure_executed=True,
-                            claimed_expression=f"{est_col}={est_v} [{low_v}, {high_v}]",
-                            observed_or_computed_value=[low_v, est_v, high_v],
-                            formula_or_rule="ci_lower <= point_estimate <= ci_upper",
+                            claimed_expression=f"{entity_val} {src_col}={claimed_k}/{denom}",
+                            observed_or_computed_value=observed_k,
+                            formula_or_rule=(
+                                f"count_distinct({t_sample_col} where {t_ent_col}=='{entity_val}' "
+                                f"and {t_type_col}=='{evt_code}') == {claimed_k}"
+                            ),
                             passed=passed,
                             discrepancy_category=(
                                 DISCREPANCY_NONE
                                 if passed
-                                else DISCREPANCY_PUBLISHED_REPORTING
+                                else DISCREPANCY_INCONSISTENT_UNEXPLAINED
                             ),
+                            independence=INDEPENDENCE_INDEPENDENT_SOURCE,
+                            statistical_context={
+                                "denominator": denom,
+                                "group_definition": link.get("subgroup_label", ""),
+                            },
                             explanation=(
-                                f"Verified CI bounds [{low_v}, {high_v}] bracket {est_col}={est_v}."
+                                f"Cross-checked {entity_val} ({evt_code}) against companion dataset "
+                                f"'{companion_ref.worksheet_or_object or Path(companion_ref.source_file).name}': "
+                                f"observed {observed_k}, reported {claimed_k}."
                             ),
                         )
                     )
+                else:
+                    note = link.get("unmatched_denominator_note")
+                    if note and note not in limitations:
+                        limitations.append(note)
 
-        # Check C: Bonferroni p-value consistency (e.g., Mathys Summary_table: bonferroni.pval == min(1, p-val * m))
-        if "p-val" in vals and "bonferroni.pval" in vals:
-            raw_p = _to_float(vals.get("p-val"))
-            bonf_p = _to_float(vals.get("bonferroni.pval"))
-            m_tests = len(rows)
-            if raw_p is not None and bonf_p is not None and m_tests >= 2:
-                expected_bonf = min(1.0, raw_p * m_tests)
-                rel_tol = max(abs(expected_bonf) * 1e-5, 1e-12)
-                passed = abs(expected_bonf - bonf_p) <= rel_tol
-                checks.append(
-                    VerificationCheckRecord(
-                        check_id=f"{unit.unit_id}::CHK-{len(checks)+1:02d}",
-                        modality="quantitative",
-                        check_type="multiple_comparison_bonferroni_check",
-                        procedure_executed=True,
-                        claimed_expression=f"p-val={raw_p}, bonferroni.pval={bonf_p} (m={m_tests})",
-                        observed_or_computed_value=expected_bonf,
-                        formula_or_rule=f"min(1.0, p_val * {m_tests}) == bonferroni_pval",
-                        passed=passed,
-                        discrepancy_category=(
-                            DISCREPANCY_NONE if passed else DISCREPANCY_SOURCE_DATA
-                        ),
-                        statistical_context={
-                            "num_hypotheses_m": m_tests,
-                            "adjustment": "Bonferroni",
-                        },
-                        explanation=(
-                            f"Recomputed Bonferroni p-value across m={m_tests} cell types: "
-                            f"{expected_bonf:.6g} vs {bonf_p:.6g}."
-                        ),
+            if matched_cols_here:
+                independent_evidence.append(
+                    workspace.build_evidence_provenance(
+                        companion_ref,
+                        row_numbers=[r.row_number for r in matching_events[:20]],
+                        columns_used=[t_ent_col, t_type_col, t_sample_col],
+                        snapshot=f"Matched {len(matching_events)} event rows for {entity_val}",
                     )
                 )
 
-        # Check D: Compositional / Allele Simplex Sum across multi-row table (e.g. Strittmatter Table 1)
-        freq_cols = [
-            c
-            for c in ds_ref.columns
-            if c.endswith("_frequency") and len(rows) >= 2
-        ]
-        if freq_cols and "allele" in ds_ref.columns:
-            for f_col in freq_cols:
-                col_vals = [_to_float(r.values.get(f_col)) for r in rows]
-                if all(v is not None for v in col_vals):
-                    total_freq = sum(v for v in col_vals if v is not None)
-                    # Allow k * 0.005 rounding tolerance across k alleles
-                    tol = len(rows) * 0.005 + 1e-6
-                    passed = abs(total_freq - 1.0) <= tol
-                    checks.append(
-                        VerificationCheckRecord(
-                            check_id=f"{unit.unit_id}::CHK-{len(checks)+1:02d}",
-                            modality="quantitative",
-                            check_type="probability_simplex_sum",
-                            procedure_executed=True,
-                            claimed_expression=f"sum({f_col}) across {len(rows)} alleles == 1.0",
-                            observed_or_computed_value=round(total_freq, 4),
-                            formula_or_rule=f"abs(sum({f_col}) - 1.0) <= {round(tol, 4)}",
-                            passed=passed,
-                            discrepancy_category=(
-                                DISCREPANCY_NONE
-                                if passed
-                                else DISCREPANCY_PUBLISHED_REPORTING
-                            ),
-                            statistical_context={"rounding_tolerance": round(tol, 4)},
-                            explanation=(
-                                f"Allele frequencies in '{f_col}' sum to {total_freq:.2f} "
-                                f"(within {len(rows)}-term rounding tolerance ±{tol:.3f})."
-                            ),
+        # 3. Generic Confidence-Interval Bracket Consistency
+        ci_pairs = roles.get("ci_pairs")
+        if not ci_pairs:
+            ci_pairs = []
+            for col in ds_ref.columns:
+                if "lower" in col.lower():
+                    suffix = re.sub(r"^.*?lower", "", col, flags=re.IGNORECASE)
+                    upper_c = next(
+                        (
+                            c
+                            for c in ds_ref.columns
+                            if "upper" in c.lower() and c.lower().endswith(suffix.lower())
+                        ),
+                        None,
+                    )
+                    est_c = next(
+                        (
+                            c
+                            for c in ds_ref.columns
+                            if c not in (col, upper_c)
+                            and "lower" not in c.lower()
+                            and "upper" not in c.lower()
+                            and "p_val" not in c.lower()
+                            and (not suffix or c.lower().endswith(suffix.lower()))
+                            and _to_float(vals.get(c)) is not None
+                        ),
+                        None,
+                    )
+                    if upper_c and est_c:
+                        ci_pairs.append(
+                            {"estimate": est_c, "lower": col, "upper": upper_c}
                         )
-                    )
 
-        # Check E: Cases <= At-Risk participants & cross-row cohort total (e.g. Meigs Figure 1B)
-        if (
-            "participants_at_risk" in vals
-            and "incident_diabetes_cases" in vals
-        ):
-            n_risk = _to_float(vals.get("participants_at_risk"))
-            k_cases = _to_float(vals.get("incident_diabetes_cases"))
-            if n_risk is not None and k_cases is not None and n_risk > 0:
-                passed = 0 <= k_cases <= n_risk
-                total_cohort = int(
-                    sum(_to_float(r.values.get("participants_at_risk")) or 0 for r in rows)
+        for pair in ci_pairs:
+            est_c, low_c, high_c = pair["estimate"], pair["lower"], pair["upper"]
+            est_v, low_v, high_v = (
+                _to_float(vals.get(est_c)),
+                _to_float(vals.get(low_c)),
+                _to_float(vals.get(high_c)),
+            )
+            if est_v is not None and low_v is not None and high_v is not None:
+                bounds = pair.get("domain_bounds")
+                in_domain = (
+                    (bounds[0] <= est_v <= bounds[1])
+                    if isinstance(bounds, list) and len(bounds) == 2
+                    else True
                 )
-                checks.append(
+                passed = (low_v <= est_v <= high_v) and in_domain
+                internally_checked_cols.update({low_c, high_c})
+                internal_checks.append(
                     VerificationCheckRecord(
-                        check_id=f"{unit.unit_id}::CHK-{len(checks)+1:02d}",
+                        check_id=f"{claim.claim_id}::INT-{len(internal_checks)+1:02d}",
                         modality="quantitative",
-                        check_type="incidence_count_bounds_and_cohort_partition",
+                        check_type="confidence_interval_consistency",
                         procedure_executed=True,
-                        claimed_expression=f"{int(k_cases)} cases among {int(n_risk)} at risk",
-                        observed_or_computed_value={
-                            "group_incidence_pct": round((k_cases / n_risk) * 100.0, 2),
-                            "cohort_total_at_risk": total_cohort,
-                        },
-                        formula_or_rule="0 <= incident_cases <= participants_at_risk",
+                        claimed_expression=f"{est_c}={est_v} [{low_v}, {high_v}]",
+                        observed_or_computed_value=[low_v, est_v, high_v],
+                        formula_or_rule="ci_lower <= point_estimate <= ci_upper",
                         passed=passed,
                         discrepancy_category=(
                             DISCREPANCY_NONE
                             if passed
                             else DISCREPANCY_PUBLISHED_REPORTING
                         ),
+                        independence=INDEPENDENCE_INTERNAL_CONSISTENCY,
+                        explanation=f"Internal CI check: [{low_v}, {high_v}] brackets {est_c}={est_v}.",
+                    )
+                )
+
+        # 4. Multiple-Testing Bonferroni Check (with mandatory explicit family-size assumption!)
+        raw_p_col = roles.get("raw_p_column") or next(
+            (c for c in ds_ref.columns if c.lower() in ("p-val", "p_val", "pval", "p_value")),
+            None,
+        )
+        bonf_col = roles.get("adjusted_p_column") or next(
+            (c for c in ds_ref.columns if "bonferroni" in c.lower()),
+            None,
+        )
+        if raw_p_col and bonf_col and raw_p_col in vals and bonf_col in vals:
+            raw_p = _to_float(vals.get(raw_p_col))
+            bonf_p = _to_float(vals.get(bonf_col))
+            m_tests = len(rows)
+            if raw_p is not None and bonf_p is not None and m_tests >= 2:
+                expected_bonf = min(1.0, raw_p * m_tests)
+                rel_tol = max(abs(expected_bonf) * 1e-5, 1e-12)
+                passed = abs(expected_bonf - bonf_p) <= rel_tol
+                bonf_assumption = (
+                    assumptions[0]
+                    if assumptions
+                    else (
+                        f"Bonferroni family-size assumption: m={m_tests} inferred from table row count; "
+                        "table metadata does not independently declare the hypothesis family size."
+                    )
+                )
+                if bonf_assumption not in assumptions:
+                    assumptions.append(bonf_assumption)
+                internally_checked_cols.add(bonf_col)
+                internal_checks.append(
+                    VerificationCheckRecord(
+                        check_id=f"{claim.claim_id}::INT-{len(internal_checks)+1:02d}",
+                        modality="quantitative",
+                        check_type="multiple_comparison_bonferroni_check",
+                        procedure_executed=True,
+                        claimed_expression=f"{raw_p_col}={raw_p} -> {bonf_col}={bonf_p} (assumed m={m_tests})",
+                        observed_or_computed_value=expected_bonf,
+                        formula_or_rule=f"min(1.0, p_val * {m_tests}) == bonferroni_pval",
+                        passed=passed,
+                        discrepancy_category=(
+                            DISCREPANCY_NONE
+                            if passed
+                            else DISCREPANCY_INCONSISTENT_UNEXPLAINED
+                        ),
+                        independence=INDEPENDENCE_INTERNAL_CONSISTENCY,
+                        assumptions=[bonf_assumption],
+                        statistical_context={
+                            "assumed_num_hypotheses_m": m_tests,
+                            "adjustment": "Bonferroni",
+                        },
                         explanation=(
-                            f"Valid incidence partition ({int(k_cases)}/{int(n_risk)} = "
-                            f"{(k_cases/n_risk)*100:.1f}%; 3-stratum cohort sum = {total_cohort})."
+                            f"Internal Bonferroni relation holds for m={m_tests} rows "
+                            f"({expected_bonf:.6g} vs {bonf_p:.6g})."
                         ),
                     )
                 )
 
-        if not checks:
-            limitations.append(
-                "Tabular summary row contains reported model parameters or descriptive values "
-                "without independent raw observations to recompute them."
+        # 5. Compositional / Simplex Sum Check across rows
+        # Only treat *_frequency columns as a probability simplex across rows when explicitly
+        # declared in roles["frequency_columns"] OR when the primary row-key column represents
+        # mutually exclusive categories of one distribution (e.g., allele/genotype/category),
+        # never when rows represent separate cohorts/groups (e.g., cases vs controls).
+        key_col_lower = ds_ref.columns[0].lower() if ds_ref.columns else ""
+        is_compositional_row_axis = any(
+            tok in key_col_lower
+            for tok in ("allele", "genotype", "category", "class", "outcome", "type")
+        ) and not any(
+            tok in key_col_lower
+            for tok in ("group", "cohort", "population", "arm", "study", "patient")
+        )
+        freq_cols = roles.get("frequency_columns") or (
+            [
+                c
+                for c in ds_ref.columns
+                if c.lower().endswith("_frequency") and len(rows) >= 2
+            ]
+            if is_compositional_row_axis
+            else []
+        )
+        if freq_cols and len(rows) >= 2:
+            for f_col in freq_cols:
+                col_vals = [_to_float(r.values.get(f_col)) for r in rows]
+                if all(v is not None for v in col_vals):
+                    raw_strs = [str(r.values.get(f_col)) for r in rows]
+                    ulps = [_decimal_places_and_half_ulp(s)[1] for s in raw_strs]
+                    tol = sum(ulps) + 1e-6
+                    total_freq = sum(v for v in col_vals if v is not None)
+                    passed = abs(total_freq - 1.0) <= tol
+                    internally_checked_cols.add(f_col)
+                    internal_checks.append(
+                        VerificationCheckRecord(
+                            check_id=f"{claim.claim_id}::INT-{len(internal_checks)+1:02d}",
+                            modality="quantitative",
+                            check_type="probability_simplex_sum",
+                            procedure_executed=True,
+                            claimed_expression=f"sum({f_col}) across {len(rows)} categories == 1.0",
+                            observed_or_computed_value=round(total_freq, 4),
+                            formula_or_rule=f"abs(sum({f_col}) - 1.0) <= {round(tol, 4)}",
+                            passed=passed,
+                            discrepancy_category=(
+                                DISCREPANCY_NONE
+                                if passed
+                                else DISCREPANCY_INCONSISTENT_UNEXPLAINED
+                            ),
+                            independence=INDEPENDENCE_INTERNAL_CONSISTENCY,
+                            statistical_context={"rounding_tolerance": round(tol, 4)},
+                            explanation=(
+                                f"Internal simplex sum across {len(rows)} categories in '{f_col}' = {total_freq:.2f} "
+                                f"(tolerance ±{tol:.3f})."
+                            ),
+                        )
+                    )
+
+        # 6. Event Count <= At-Risk Count Bound Check
+        at_risk_col = roles.get("at_risk_column") or next(
+            (c for c in ds_ref.columns if "at_risk" in c.lower()), None
+        )
+        event_col = roles.get("event_count_column") or next(
+            (c for c in ds_ref.columns if "incident" in c.lower() or "events" in c.lower()),
+            None,
+        )
+        if at_risk_col and event_col:
+            n_risk = _to_float(vals.get(at_risk_col))
+            k_evt = _to_float(vals.get(event_col))
+            if n_risk is not None and k_evt is not None and n_risk > 0:
+                passed = 0.0 <= k_evt <= n_risk
+                internally_checked_cols.update({at_risk_col, event_col})
+                internal_checks.append(
+                    VerificationCheckRecord(
+                        check_id=f"{claim.claim_id}::INT-{len(internal_checks)+1:02d}",
+                        modality="quantitative",
+                        check_type="count_bound_consistency",
+                        procedure_executed=True,
+                        claimed_expression=f"0 <= {event_col} ({int(k_evt)}) <= {at_risk_col} ({int(n_risk)})",
+                        observed_or_computed_value=[int(k_evt), int(n_risk)],
+                        formula_or_rule="0 <= event_count <= at_risk_count",
+                        passed=passed,
+                        discrepancy_category=(
+                            DISCREPANCY_NONE
+                            if passed
+                            else DISCREPANCY_PUBLISHED_REPORTING
+                        ),
+                        independence=INDEPENDENCE_INTERNAL_CONSISTENCY,
+                        explanation=f"Internal count bound check: 0 <= {int(k_evt)} <= {int(n_risk)}.",
+                    )
+                )
+
+        self_ev = workspace.build_evidence_provenance(
+            ds_ref,
+            row_numbers=[target_row.row_number],
+            columns_used=list(ds_ref.columns[:8]),
+            snapshot=claim.verbatim_text,
+        )
+
+        # Identify unchecked primary quantitative columns in this row!
+        # Self-row arithmetic (e.g., CI bounds or Bonferroni multiplication) NEVER verifies the underlying point estimates/z-scores/p-values!
+        identifier_cols = {
+            ds_ref.columns[0],
+            entity_col or "",
+            roles.get("score_min_column") or "",
+            roles.get("score_max_column") or "",
+        }
+        unchecked_primary_cols: list[str] = []
+        for col in ds_ref.columns:
+            if col in identifier_cols or vals.get(col) is None:
+                continue
+            if col in independently_verified_cols:
+                continue
+            # A percentage column whose numerator/denominator was independently verified is also independently verified!
+            matching_frac = next(
+                (fc for fc, pc in frac_pairs if pc == col and fc in independently_verified_cols),
+                None,
+            )
+            if matching_frac is not None:
+                continue
+            if _to_float(vals.get(col)) is not None or _FRACTION_STR_RE.match(
+                str(vals.get(col))
+            ):
+                unchecked_primary_cols.append(col)
+
+        out_units: list[AtomicVerificationResult] = []
+
+        # Emit preserved subclaim 1: Independently verified cross-dataset checks (if any)
+        if independent_checks:
+            ind_failed = [c for c in independent_checks if c.passed is False]
+            if any(
+                c.discrepancy_category == DISCREPANCY_INCONSISTENT_UNEXPLAINED
+                for c in ind_failed
+            ):
+                ind_verdict = VERDICT_CANNOT_BE_ASSESSED
+                ind_scope = SCOPE_UNVERIFIED
+                ind_gap: str | None = GAP_INCONSISTENT_UNEXPLAINED
+                ind_reason = f"{NON_FALSIFICATION_NOTICE} " + " ".join(
+                    c.explanation for c in independent_checks
+                )
+            elif ind_failed:
+                ind_verdict = VERDICT_CONTRADICTED
+                ind_scope = SCOPE_UNVERIFIED
+                ind_gap = None
+                ind_reason = " ".join(c.explanation for c in independent_checks)
+            else:
+                ind_verdict = VERDICT_VERIFIED
+                ind_scope = derive_allowed_verification_scope(
+                    VERDICT_VERIFIED,
+                    independent_evidence,
+                    independence=INDEPENDENCE_INDEPENDENT_SOURCE,
+                )
+                ind_gap = None
+                ind_reason = " ".join(c.explanation for c in independent_checks)
+
+            ind_clause = "; ".join(
+                f"{c}={vals.get(c)}"
+                for c in ds_ref.columns
+                if c in independently_verified_cols or c == entity_col
+            )
+            ind_unit = AtomicClaimUnit(
+                unit_id=f"{claim.claim_id}::U{len(out_units)+1:02d}",
+                parent_claim_id=claim.claim_id,
+                verbatim_clause=ind_clause or claim.verbatim_text,
+                parent_relative_char_span=(0, len(claim.verbatim_text)),
+                assertion_modality="quantitative",
+            )
+            ind_conf = _build_confidence(
+                verdict=ind_verdict,
+                independence=INDEPENDENCE_INDEPENDENT_SOURCE,
+                evidence_list=independent_evidence,
+                evidence_strength=EVIDENCE_DIRECT,
+                execution_status=EXEC_EXECUTED_ON_DATA,
+            )
+            out_units.append(
+                AtomicVerificationResult(
+                    unit=ind_unit,
+                    verdict=ind_verdict,
+                    verification_scope=ind_scope,
+                    independence=INDEPENDENCE_INDEPENDENT_SOURCE,
+                    evidence_strength=EVIDENCE_DIRECT,
+                    assessment_gap_reason=ind_gap,
+                    matched_evidence=independent_evidence,
+                    checks=independent_checks,
+                    confidence=ind_conf,
+                    reasoning=ind_reason,
+                    assumptions=assumptions,
+                    limitations=limitations,
+                )
+            )
+
+        # Emit preserved subclaim 2: Internal arithmetic consistency checks (if any)
+        if internal_checks:
+            hard_int_fail = [
+                c
+                for c in internal_checks
+                if c.passed is False
+                and c.discrepancy_category == DISCREPANCY_PUBLISHED_REPORTING
+            ]
+            unexp_int_fail = [
+                c
+                for c in internal_checks
+                if c.passed is False
+                and c.discrepancy_category == DISCREPANCY_INCONSISTENT_UNEXPLAINED
+            ]
+            if hard_int_fail:
+                int_verdict = VERDICT_CONTRADICTED
+                int_scope = SCOPE_UNVERIFIED
+                int_gap = None
+            elif unexp_int_fail:
+                int_verdict = VERDICT_CANNOT_BE_ASSESSED
+                int_scope = SCOPE_UNVERIFIED
+                int_gap = GAP_INCONSISTENT_UNEXPLAINED
+            else:
+                int_verdict = VERDICT_VERIFIED
+                int_scope = SCOPE_INTERNAL_ARITHMETIC
+                int_gap = None
+
+            int_clause = "; ".join(
+                f"{c}={vals.get(c)}"
+                for c in ds_ref.columns
+                if c in internally_checked_cols or c == ds_ref.columns[0]
+            )
+            int_unit = AtomicClaimUnit(
+                unit_id=f"{claim.claim_id}::U{len(out_units)+1:02d}",
+                parent_claim_id=claim.claim_id,
+                verbatim_clause=int_clause or claim.verbatim_text,
+                parent_relative_char_span=(0, len(claim.verbatim_text)),
+                assertion_modality="quantitative",
+            )
+            int_conf = _build_confidence(
+                verdict=int_verdict,
+                independence=INDEPENDENCE_INTERNAL_CONSISTENCY,
+                evidence_list=[self_ev],
+                evidence_strength=EVIDENCE_DIRECT,
+                execution_status=EXEC_INTERNAL_ARITHMETIC,
+            )
+            int_reason = (
+                (f"{NON_FALSIFICATION_NOTICE} " if unexp_int_fail else "")
+                + " ".join(c.explanation for c in internal_checks)
+            )
+            out_units.append(
+                AtomicVerificationResult(
+                    unit=int_unit,
+                    verdict=int_verdict,
+                    verification_scope=int_scope,
+                    independence=INDEPENDENCE_INTERNAL_CONSISTENCY,
+                    evidence_strength=EVIDENCE_DIRECT,
+                    assessment_gap_reason=int_gap,
+                    matched_evidence=[self_ev],
+                    checks=internal_checks,
+                    confidence=int_conf,
+                    reasoning=int_reason,
+                    assumptions=assumptions,
+                    limitations=limitations
+                    + [
+                        "Internal table arithmetic check only; does not independently verify primary measurements from raw study data."
+                    ],
+                )
+            )
+
+        # Emit subclaim 3: Unchecked primary empirical/model columns in the row (ensuring self-row checks never make the parent claim look independently Verified!)
+        if unchecked_primary_cols or not out_units:
+            un_clause = "; ".join(
+                f"{c}={vals.get(c)}" for c in unchecked_primary_cols
+            ) or claim.verbatim_text
+            un_unit = AtomicClaimUnit(
+                unit_id=f"{claim.claim_id}::U{len(out_units)+1:02d}",
+                parent_claim_id=claim.claim_id,
+                verbatim_clause=un_clause,
+                parent_relative_char_span=(0, len(claim.verbatim_text)),
+                assertion_modality="quantitative",
             )
             unavailable.append(
-                "Raw observation-level inputs required to independently re-estimate reported table values."
+                f"Primary observations or model covariates required to independently recompute ({', '.join(unchecked_primary_cols[:5])}) are not present."
             )
-            ev_prov = workspace.build_evidence_provenance(
-                ds_ref,
-                row_numbers=[target_row.row_number],
-                columns_used=list(ds_ref.columns[:6]),
-                snapshot=claim.verbatim_text,
-            )
-            conf = _build_confidence(
+            un_conf = _build_confidence(
                 verdict=VERDICT_CANNOT_BE_ASSESSED,
-                evidence_list=[ev_prov],
+                independence=INDEPENDENCE_NONE,
+                evidence_list=[self_ev],
                 evidence_strength=EVIDENCE_INDIRECT,
                 execution_status=EXEC_NOT_EXECUTED,
                 extra_rationale=[
-                    "Self-referencing a single table row without independent columns or raw data does not constitute verification."
+                    "Self-referencing a table row's reported point estimates without independent raw observations does not constitute independent scientific verification."
                 ],
             )
-            return (
+            out_units.append(
                 AtomicVerificationResult(
-                    unit=unit,
+                    unit=un_unit,
                     verdict=VERDICT_CANNOT_BE_ASSESSED,
                     verification_scope=SCOPE_UNVERIFIED,
+                    independence=INDEPENDENCE_NONE,
                     evidence_strength=EVIDENCE_INDIRECT,
                     assessment_gap_reason=GAP_ANALYSIS_NOT_REPRODUCIBLE,
-                    matched_evidence=[ev_prov],
-                    checks=[],
-                    confidence=conf,
+                    matched_evidence=[self_ev],
+                    confidence=un_conf,
                     reasoning=(
-                        "Row values are faithfully recorded in the dataset, but independent "
-                        "re-estimation requires unprovided primary data or model training inputs."
+                        f"Reported table values ({', '.join(unchecked_primary_cols[:5])}) cannot be independently "
+                        "re-derived without raw observation-level study inputs."
                     ),
+                    assumptions=assumptions,
                     limitations=limitations,
-                ),
-                unavailable,
+                )
             )
 
-        # Attach structured table provenance
-        evidence_items.append(
-            workspace.build_evidence_provenance(
-                ds_ref,
-                row_numbers=[r.row_number for r in rows[:15]],
-                columns_used=list(ds_ref.columns[:8]),
-                snapshot=claim.verbatim_text,
-            )
-        )
-        origin_tier, _ = workspace.dataset_origins[ds_ref.reference_id]
-        if origin_tier == ORIGIN_PUBLISHED_TABLE_OR_FIGURE:
-            limitations.append(
-                "Source CSV is a published table/figure extract; checks confirm internal "
-                "mathematical consistency (and any cross-dataset matches), not raw participant reanalysis."
-            )
-
-        any_failed = any(c.passed is False for c in checks)
-        verdict = VERDICT_CONTRADICTED if any_failed else VERDICT_VERIFIED
-        scope = derive_allowed_verification_scope(verdict, evidence_items)
-        exec_stat = (
-            EXEC_EXECUTED_ON_DATA
-            if any(
-                ev.evidence_origin
-                in (ORIGIN_ORIGINAL_UNDERLYING_DATA, ORIGIN_AUTHOR_PROCESSED_DATA)
-                for ev in evidence_items
-            )
-            else EXEC_TABLE_CROSS_CHECKED
-        )
-        conf = _build_confidence(
-            verdict=verdict,
-            evidence_list=evidence_items,
-            evidence_strength=EVIDENCE_DIRECT,
-            execution_status=exec_stat,
-        )
-        reasoning = " ".join(c.explanation for c in checks)
-        return (
-            AtomicVerificationResult(
-                unit=unit,
-                verdict=verdict,
-                verification_scope=scope,
-                evidence_strength=EVIDENCE_DIRECT,
-                matched_evidence=evidence_items,
-                checks=checks,
-                confidence=conf,
-                reasoning=reasoning,
-                limitations=limitations,
-            ),
-            unavailable,
-        )
+        return out_units, unavailable
 
     # ------------------------------------------------------------------
-    # Correction Notice Claims
+    # Generic Conservative Correction / Erratum Handling
     # ------------------------------------------------------------------
     def _verify_correction_claim(
         self,
         claim: ScientificClaim,
         unit: AtomicClaimUnit,
-        workspace: PaperEvidenceWorkspace,
     ) -> AtomicVerificationResult:
-        # Cross-check if the correction refers to a dataset present in the paper
-        # (e.g., Mathys author_correction.pdf referring to Supplementary Table 2 Ex..Mic columns)
-        text_lower = claim.display_excerpt.lower()
-        checks: list[VerificationCheckRecord] = []
-        ev_list: list[EvidenceProvenance] = [
-            EvidenceProvenance(
-                paper_id=claim.provenance.paper_id,
-                source_file=claim.provenance.source_file,
-                source_sha256=claim.provenance.source_sha256,
-                document_role="correction",
-                source_type=SOURCE_TYPE_CORRECTION_NOTICE,
-                evidence_origin=ORIGIN_PUBLISHED_TABLE_OR_FIGURE,
-                origin_classification_basis="official_published_correction_pdf",
-                page_number=claim.provenance.page_number,
-                section=SECTION_CORRECTION,
-                table_or_figure_id=claim.provenance.table_or_figure_id,
-                excerpt_or_row_snapshot=claim.display_excerpt[:350],
-            )
-        ]
-
-        if "supplementary table 2" in text_lower and "early.pathology" in text_lower:
-            st2_refs = [
-                d
-                for d in workspace.dataset_refs
-                if "supplementary_table_02" in d.source_file
-                and d.worksheet_or_object in ("Ex", "In", "Ast", "Oli", "Opc", "Mic")
-            ]
-            if st2_refs:
-                sample_rows = workspace.peek_dataset_rows(st2_refs[0], limit=2)
-                subheaders = (
-                    [str(v) for v in sample_rows[0].values.values() if v is not None]
-                    if sample_rows
-                    else []
-                )
-                found_labels = any("early.pathology.mean" in s for s in subheaders)
-                checks.append(
-                    VerificationCheckRecord(
-                        check_id=f"{unit.unit_id}::CHK-01",
-                        modality="qualitative",
-                        check_type="correction_notice_dataset_alignment",
-                        procedure_executed=True,
-                        claimed_expression="Worksheets Ex, In, Ast, Oli, Opc, Mic contain early.pathology.mean / late.pathology.mean columns",
-                        observed_or_computed_value={
-                            "matched_worksheets": [
-                                d.worksheet_or_object for d in st2_refs
-                            ],
-                            "subheader_labels_present": found_labels,
-                        },
-                        formula_or_rule="len(matched_worksheets) == 6 and 'early.pathology.mean' in subheaders",
-                        passed=len(st2_refs) == 6 and found_labels,
-                        explanation=(
-                            "Verified all 6 named worksheets ('Ex', 'In', 'Ast', 'Oli', 'Opc', 'Mic') "
-                            "and subheader labels 'early.pathology.mean'/'late.pathology.mean' exist in supplementary_table_02.xlsx."
-                        ),
-                    )
-                )
-                ev_list.append(
-                    workspace.build_evidence_provenance(
-                        st2_refs[0],
-                        row_numbers=[2],
-                        columns_used=st2_refs[0].columns[:4],
-                        snapshot="Worksheets Ex..Mic subheader row contains early.pathology.mean & late.pathology.mean",
-                    )
-                )
-
-        if checks and all(c.passed for c in checks):
-            scope = derive_allowed_verification_scope(VERDICT_VERIFIED, ev_list)
-            conf = _build_confidence(
-                verdict=VERDICT_VERIFIED,
-                evidence_list=ev_list,
-                evidence_strength=EVIDENCE_DIRECT,
-                execution_status=EXEC_EXECUTED_ON_DATA,
-            )
-            return AtomicVerificationResult(
-                unit=unit,
-                verdict=VERDICT_VERIFIED,
-                verification_scope=scope,
-                evidence_strength=EVIDENCE_DIRECT,
-                matched_evidence=ev_list,
-                checks=checks,
-                confidence=conf,
-                reasoning=checks[0].explanation,
-            )
-
+        ev = EvidenceProvenance(
+            paper_id=claim.provenance.paper_id,
+            source_file=claim.provenance.source_file,
+            source_sha256=claim.provenance.source_sha256,
+            document_role="correction",
+            source_type=SOURCE_TYPE_CORRECTION_NOTICE,
+            evidence_origin=ORIGIN_PUBLISHED_TABLE_OR_FIGURE,
+            origin_classification_basis="official_published_correction_pdf",
+            page_number=claim.provenance.page_number,
+            section=SECTION_CORRECTION,
+            table_or_figure_id=claim.provenance.table_or_figure_id,
+            excerpt_or_row_snapshot=claim.display_excerpt[:350],
+        )
         conf = _build_confidence(
             verdict=VERDICT_CANNOT_BE_ASSESSED,
-            evidence_list=ev_list,
+            independence=INDEPENDENCE_NONE,
+            evidence_list=[ev],
             evidence_strength=EVIDENCE_INDIRECT,
             execution_status=EXEC_NOT_EXECUTED,
             extra_rationale=[
-                "Authoritative erratum recorded; original uncorrected pre-publication artifact is not separately stored for diffing."
+                "Authoritative erratum recorded; original pre-correction artifact is not separately stored for independent comparison."
             ],
         )
         return AtomicVerificationResult(
             unit=unit,
             verdict=VERDICT_CANNOT_BE_ASSESSED,
             verification_scope=SCOPE_UNVERIFIED,
+            independence=INDEPENDENCE_NONE,
             evidence_strength=EVIDENCE_INDIRECT,
             assessment_gap_reason=GAP_MISSING_UNDERLYING_DATA,
-            matched_evidence=ev_list,
+            matched_evidence=[ev],
             confidence=conf,
             reasoning=(
-                "Recorded authoritative correction notice; underlying uncorrected table/figure "
-                "is not present as a separate dataset file in the repository."
+                "Recorded authoritative correction notice; pre-correction source version "
+                "is not separately available for independent diff verification."
             ),
-        )
-
-    # ------------------------------------------------------------------
-    # Prose & Caption Atomic Unit Verification
-    # ------------------------------------------------------------------
-    def _verify_prose_atomic_unit(
-        self,
-        claim: ScientificClaim,
-        unit: AtomicClaimUnit,
-        workspace: PaperEvidenceWorkspace,
-        config: VerificationConfig,
-    ) -> tuple[AtomicVerificationResult, list[str]]:
-        clause = _collapse_ws(unit.verbatim_clause)
-        full_claim_text = _collapse_ws(claim.verbatim_text)
-        has_ocr_flag = "pdf_token_concatenation_artifact" in claim.uncertainty_reasons
-
-        # 0. Check if an official published correction actively invalidates this prose claim!
-        corr_conflict = self._check_against_corrections(claim, clause, workspace)
-        if corr_conflict is not None:
-            return corr_conflict, []
-
-        # 1. External literature reference only (no internal table/figure reference)
-        ext_only = (
-            bool(claim.supporting_references)
-            and all(r.ref_type == "external_citation" for r in claim.supporting_references)
-            and not workspace.dataset_refs
-        )
-        if ext_only:
-            conf = _build_confidence(
-                verdict=VERDICT_CANNOT_BE_ASSESSED,
-                evidence_list=[],
-                evidence_strength=EVIDENCE_NONE,
-                execution_status=EXEC_NOT_EXECUTED,
-                extra_rationale=["Statement cites external prior literature only."],
-            )
-            return (
-                AtomicVerificationResult(
-                    unit=unit,
-                    verdict=VERDICT_CANNOT_BE_ASSESSED,
-                    verification_scope=SCOPE_UNVERIFIED,
-                    evidence_strength=EVIDENCE_NONE,
-                    assessment_gap_reason=GAP_EXTERNAL_LITERATURE,
-                    confidence=conf,
-                    reasoning="Claim references external literature rather than internal study datasets.",
-                ),
-                ["External cited study data not included in repository."],
-            )
-
-        # 2. Match candidate structured datasets in this paper
-        candidate_datasets = self._rank_candidate_datasets(
-            claim, clause, full_claim_text, workspace
-        )
-
-        # 3. Try specialized generalizable quantitative + qualitative verifiers against matched datasets
-        for ds_ref in candidate_datasets:
-            attempt = self._evaluate_clause_against_dataset(
-                claim=claim,
-                unit=unit,
-                clause=clause,
-                ds_ref=ds_ref,
-                workspace=workspace,
-                config=config,
-                has_ocr_flag=has_ocr_flag,
-            )
-            if attempt is not None:
-                return attempt
-
-        # 4. If a referenced table/dataset exists in the paper, distinguish indirect_evidence
-        #    (related table lacks required variables) vs missing_underlying_data vs prose_repetition_only
-        if candidate_datasets:
-            top_ds = candidate_datasets[0]
-            ev_prov = workspace.build_evidence_provenance(
-                top_ds,
-                row_numbers=[],
-                columns_used=list(top_ds.columns[:6]),
-                snapshot=f"Columns available: {', '.join(top_ds.columns[:8])}",
-            )
-            conf = _build_confidence(
-                verdict=VERDICT_CANNOT_BE_ASSESSED,
-                evidence_list=[ev_prov],
-                evidence_strength=EVIDENCE_INDIRECT,
-                execution_status=EXEC_NOT_EXECUTED,
-                has_ocr_or_ambiguity=has_ocr_flag,
-                extra_rationale=[
-                    f"Related dataset '{top_ds.source_file}' ({top_ds.worksheet_or_object or 'CSV'}) "
-                    "was located, but its columns do not contain the specific variables or raw covariates required to prove this clause."
-                ],
-            )
-            return (
-                AtomicVerificationResult(
-                    unit=unit,
-                    verdict=VERDICT_CANNOT_BE_ASSESSED,
-                    verification_scope=SCOPE_UNVERIFIED,
-                    evidence_strength=EVIDENCE_INDIRECT,
-                    assessment_gap_reason=GAP_RELATED_TABLE_LACKS_VARIABLES,
-                    matched_evidence=[ev_prov],
-                    confidence=conf,
-                    reasoning=(
-                        f"Matched related table '{top_ds.inferred_artifact_id or top_ds.worksheet_or_object or Path(top_ds.source_file).name}', "
-                        f"but available columns ({', '.join(top_ds.columns[:6])}) do not directly verify the asserted metric or model output."
-                    ),
-                    limitations=[
-                        "Related table presence alone is never treated as proof without matching cell values."
-                    ],
-                ),
-                [
-                    "Granular variables or raw model inputs not present in matched companion table."
-                ],
-            )
-
-        # 5. Check if claim is repeated in another prose section of the manuscript
-        prose_echo = self._find_manuscript_prose_echo(claim, clause, workspace)
-        if prose_echo is not None:
-            conf = _build_confidence(
-                verdict=VERDICT_CANNOT_BE_ASSESSED,
-                evidence_list=[prose_echo],
-                evidence_strength=EVIDENCE_NONE,
-                execution_status=EXEC_NOT_EXECUTED,
-                has_ocr_or_ambiguity=True,
-                extra_rationale=[
-                    "Statement is echoed in manuscript narrative, which does not count as independent empirical evidence."
-                ],
-            )
-            return (
-                AtomicVerificationResult(
-                    unit=unit,
-                    verdict=VERDICT_CANNOT_BE_ASSESSED,
-                    verification_scope=SCOPE_UNVERIFIED,
-                    evidence_strength=EVIDENCE_NONE,
-                    assessment_gap_reason=GAP_PROSE_REPETITION_ONLY,
-                    matched_evidence=[prose_echo],
-                    confidence=conf,
-                    reasoning=(
-                        "Found narrative repetition inside manuscript text, but no independent "
-                        "tabular or primary data source backs this assertion."
-                    ),
-                    limitations=[
-                        "Intra-manuscript narrative repetition is excluded as verification proof."
-                    ],
-                ),
-                ["Backing structured dataset not available in repository."],
-            )
-
-        # 6. No matching dataset or table (e.g., cites Table S3/Table 1 not included in data/, or controlled-access data)
-        cited_internal = [
-            r.identifier
-            for r in claim.supporting_references
-            if r.ref_type != "external_citation"
-        ]
-        gap = (
-            GAP_AMBIGUOUS_OR_OCR_CORRUPTED
-            if has_ocr_flag and not _NUMBER_TOKEN_RE.search(clause)
-            else GAP_MISSING_UNDERLYING_DATA
-        )
-        unavail_msg = (
-            f"Referenced artifact(s) {', '.join(cited_internal)} or underlying raw study records are not present in local data files."
-            if cited_internal
-            else "Underlying participant/sample-level data required to test this statement are not available in local repository."
-        )
-        conf = _build_confidence(
-            verdict=VERDICT_CANNOT_BE_ASSESSED,
-            evidence_list=[],
-            evidence_strength=EVIDENCE_NONE,
-            execution_status=EXEC_NOT_EXECUTED,
-            has_ocr_or_ambiguity=has_ocr_flag,
-            extra_rationale=[unavail_msg],
-        )
-        return (
-            AtomicVerificationResult(
-                unit=unit,
-                verdict=VERDICT_CANNOT_BE_ASSESSED,
-                verification_scope=SCOPE_UNVERIFIED,
-                evidence_strength=EVIDENCE_NONE,
-                assessment_gap_reason=gap,
-                confidence=conf,
-                reasoning=unavail_msg,
-            ),
-            [unavail_msg],
         )
 
     def _check_against_corrections(
         self,
         claim: ScientificClaim,
+        unit: AtomicClaimUnit,
         clause: str,
         workspace: PaperEvidenceWorkspace,
     ) -> AtomicVerificationResult | None:
-        """Detects when a published correction explicitly invalidates a manuscript claim."""
+        """Generic erratum check: contradicts ONLY when the superseded erroneous value is asserted."""
         if not workspace.correction_claims:
             return None
 
         clause_lower = clause.lower()
         for corr in workspace.correction_claims:
-            corr_lower = corr.display_excerpt.lower()
-            # Match specific corrected SNP/entity or erroneous figure panel
-            if "rs864745" in clause_lower and "rs864745" in corr_lower:
-                return self._build_correction_contradiction(
-                    unit_clause=clause,
-                    claim=claim,
-                    corr=corr,
-                    detail="Published journal correction states the rs864745 Published P Value in Table 2 was erroneous (should read 4.6×10−5).",
-                )
-            if (
-                ("panel a" in clause_lower or "figure 1a" in clause_lower)
-                and "figure 1, panel a" in corr_lower
-                and "curves" in corr_lower
-            ):
-                return self._build_correction_contradiction(
-                    unit_clause=clause,
-                    claim=claim,
-                    corr=corr,
-                    detail="Published journal correction states the curves in Figure 1, Panel A are incorrect relative to the y axis.",
-                )
+            corr_text = corr.display_excerpt
+            corr_lower = corr_text.lower()
+
+            # 1. Extract explicit "should read/have been <NEW> instead of <OLD>" pairs
+            repl_m = re.search(
+                r"should\s+(?:read|have\s+been)\s+[‘'\"`]?([^\s‘'\"`,.;]+)[’'\"`]?\s+instead\s+of\s+[‘'\"`]?([^\s‘'\"`,.;]+)[’'\"`]?",
+                corr_text,
+                flags=re.IGNORECASE,
+            )
+            # 2. Extract entity identifiers mentioned in the correction (e.g., rs\d+, quoted identifiers, Figure X Panel Y)
+            entities = re.findall(r"\brs\d+\b", corr_text, flags=re.IGNORECASE)
+            panel_m = re.search(
+                r"\b(Figure\s+\d+[A-Za-z]?,\s*Panel\s+[A-Za-z]|Figure\s+\d+[A-Za-z])\b",
+                corr_text,
+                flags=re.IGNORECASE,
+            )
+
+            if repl_m:
+                new_val, old_val = repl_m.group(1), repl_m.group(2)
+                if old_val.lower() in clause_lower:
+                    return self._build_correction_outcome(
+                        unit=unit,
+                        corr=corr,
+                        verdict=VERDICT_CONTRADICTED,
+                        detail=(
+                            f"Claim states superseded value '{old_val}', which a published "
+                            f"correction explicitly replaced with '{new_val}'."
+                        ),
+                    )
+
+            for ent in entities:
+                if re.search(rf"\b{re.escape(ent)}\b", clause, flags=re.IGNORECASE):
+                    # Check if correction gives "should read <NEW>" and clause states a DIFFERENT value for that entity
+                    should_m = re.search(
+                        r"should\s+read\s+([^\s,.;]+)", corr_text, flags=re.IGNORECASE
+                    )
+                    corr_new_str = should_m.group(1) if should_m else None
+                    clause_nums = _extract_evidential_numeric_tokens(clause)
+                    if (
+                        corr_new_str
+                        and clause_nums
+                        and not any(
+                            _token_matches_covered(tok, [corr_new_str])
+                            for tok in clause_nums
+                        )
+                    ):
+                        return self._build_correction_outcome(
+                            unit=unit,
+                            corr=corr,
+                            verdict=VERDICT_CONTRADICTED,
+                            detail=(
+                                f"Claim states value(s) {clause_nums} for corrected entity '{ent}', "
+                                f"conflict with published correction ('should read {corr_new_str}')."
+                            ),
+                        )
+                    # Merely mentioning the corrected entity without quoting an erroneous value -> Cannot be assessed!
+                    return self._build_correction_outcome(
+                        unit=unit,
+                        corr=corr,
+                        verdict=VERDICT_CANNOT_BE_ASSESSED,
+                        detail=(
+                            f"Claim mentions '{ent}', which is subject to a published correction notice, "
+                            "without quoting an erroneous value."
+                        ),
+                    )
+
+            if panel_m and "are incorrect" in corr_lower:
+                panel_label = panel_m.group(1)
+                norm_panel = panel_label.lower().replace(",", "")
+                if norm_panel in clause_lower.replace(",", ""):
+                    return self._build_correction_outcome(
+                        unit=unit,
+                        corr=corr,
+                        verdict=VERDICT_CANNOT_BE_ASSESSED,
+                        detail=(
+                            f"Claim references '{panel_label}', which is affected by a published correction notice."
+                        ),
+                    )
+
         return None
 
-    def _build_correction_contradiction(
+    def _build_correction_outcome(
         self,
-        unit_clause: str,
-        claim: ScientificClaim,
+        *,
+        unit: AtomicClaimUnit,
         corr: ScientificClaim,
+        verdict: str,
         detail: str,
     ) -> AtomicVerificationResult:
-        unit = AtomicClaimUnit(
-            unit_id=f"{claim.claim_id}::U01",
-            parent_claim_id=claim.claim_id,
-            verbatim_clause=unit_clause,
-            parent_relative_char_span=(0, len(unit_clause)),
-            assertion_modality="qualitative",
-        )
         ev = EvidenceProvenance(
             paper_id=corr.provenance.paper_id,
             source_file=corr.provenance.source_file,
@@ -2211,44 +2593,74 @@ class DeterministicVerificationBackend:
             table_or_figure_id=corr.provenance.table_or_figure_id,
             excerpt_or_row_snapshot=corr.display_excerpt[:350],
         )
-        chk = VerificationCheckRecord(
-            check_id=f"{unit.unit_id}::CHK-01",
-            modality="qualitative",
-            check_type="correction_notice_check",
-            procedure_executed=True,
-            claimed_expression=unit_clause[:180],
-            observed_or_computed_value=corr.display_excerpt[:200],
-            formula_or_rule="not invalidated_by_published_erratum",
-            passed=False,
-            discrepancy_category=DISCREPANCY_PUBLISHED_REPORTING,
-            explanation=detail,
-        )
+        checks: list[VerificationCheckRecord] = []
+        gap: str | None = GAP_AFFECTED_BY_CORRECTION
+        if verdict == VERDICT_CONTRADICTED:
+            gap = None
+            checks.append(
+                VerificationCheckRecord(
+                    check_id=f"{unit.unit_id}::CHK-01",
+                    modality="qualitative",
+                    check_type="correction_notice_check",
+                    procedure_executed=True,
+                    claimed_expression=unit.verbatim_clause[:180],
+                    observed_or_computed_value=corr.display_excerpt[:200],
+                    formula_or_rule="stated_value != superseded_erratum_value",
+                    passed=False,
+                    discrepancy_category=DISCREPANCY_PUBLISHED_REPORTING,
+                    explanation=detail,
+                )
+            )
         conf = _build_confidence(
-            verdict=VERDICT_CONTRADICTED,
+            verdict=verdict,
+            independence=INDEPENDENCE_INDEPENDENT_SOURCE
+            if verdict == VERDICT_CONTRADICTED
+            else INDEPENDENCE_NONE,
             evidence_list=[ev],
-            evidence_strength=EVIDENCE_DIRECT,
-            execution_status=EXEC_TABLE_CROSS_CHECKED,
+            evidence_strength=(
+                EVIDENCE_DIRECT
+                if verdict == VERDICT_CONTRADICTED
+                else EVIDENCE_INDIRECT
+            ),
+            execution_status=(
+                EXEC_TABLE_CROSS_CHECKED
+                if verdict == VERDICT_CONTRADICTED
+                else EXEC_NOT_EXECUTED
+            ),
         )
         return AtomicVerificationResult(
             unit=unit,
-            verdict=VERDICT_CONTRADICTED,
+            verdict=verdict,
             verification_scope=SCOPE_UNVERIFIED,
-            evidence_strength=EVIDENCE_DIRECT,
+            independence=(
+                INDEPENDENCE_INDEPENDENT_SOURCE
+                if verdict == VERDICT_CONTRADICTED
+                else INDEPENDENCE_NONE
+            ),
+            evidence_strength=(
+                EVIDENCE_DIRECT
+                if verdict == VERDICT_CONTRADICTED
+                else EVIDENCE_INDIRECT
+            ),
+            assessment_gap_reason=gap,
             matched_evidence=[ev],
-            checks=[chk],
+            checks=checks,
             confidence=conf,
             reasoning=detail,
         )
 
+    # ------------------------------------------------------------------
+    # Conservative Candidate Dataset Ranking (No Lone-Dataset or +15 Fallbacks)
+    # ------------------------------------------------------------------
     def _rank_candidate_datasets(
         self,
         claim: ScientificClaim,
         clause: str,
         full_claim_text: str,
         workspace: PaperEvidenceWorkspace,
-    ) -> list[SearchableDatasetReference]:
-        """Ranks structured datasets in the paper by artifact ID and entity/column overlap."""
-        scored: list[tuple[int, SearchableDatasetReference]] = []
+    ) -> list[tuple[SearchableDatasetReference, bool]]:
+        """Returns ``[(ds_ref, has_explicit_citation), ...]`` above strict relevance threshold."""
+        scored: list[tuple[int, bool, SearchableDatasetReference]] = []
         combined_lower = f"{clause} {full_claim_text}".lower()
         cited_ids = [
             r.identifier
@@ -2260,74 +2672,290 @@ class DeterministicVerificationBackend:
 
         for ds_ref in workspace.dataset_refs:
             score = 0
+            explicit_cit = False
+            profile = workspace.profiles_by_id.get(ds_ref.reference_id) or {}
+            aliases = list(profile.get("artifact_aliases", []))
+
             for c_id in cited_ids:
                 if (
                     _artifacts_match(c_id, ds_ref.inferred_artifact_id)
                     or _artifacts_match(c_id, ds_ref.worksheet_or_object)
                     or _artifacts_match(c_id, Path(ds_ref.source_file).stem)
+                    or any(_artifacts_match(c_id, al) for al in aliases)
                 ):
                     score += 50
+                    explicit_cit = True
 
-            # Entity / column keyword alignment
+            # Profile topic keyword alignment (strictly gated by paper_id + sha256)
+            for kw in profile.get("topic_keywords", []):
+                if kw.lower() in combined_lower:
+                    score += 10
+
+            for kw in (
+                profile.get("roles", {}).get("required_metric_keywords", [])
+                if isinstance(profile.get("roles"), dict)
+                else []
+            ):
+                if kw.lower() in combined_lower:
+                    score += 14
+
+            # Generic multi-token column alignment (requires >=2 distinct column tokens = 12 pts when uncited!)
+            matched_col_tokens: set[str] = set()
             for col in ds_ref.columns:
-                col_tokens = [
-                    t
-                    for t in re.split(r"[^a-z0-9]+", col.lower())
-                    if len(t) >= 4 and t not in ("unnamed", "value", "score", "count", "table")
-                ]
-                if any(tok in combined_lower for tok in col_tokens):
-                    score += 6
+                for tok in re.split(r"[^a-z0-9]+", col.lower()):
+                    if len(tok) >= 4 and tok not in (
+                        "unnamed",
+                        "value",
+                        "score",
+                        "count",
+                        "table",
+                        "group",
+                        "sample",
+                        "model",
+                        "type",
+                    ):
+                        if re.search(rf"\b{re.escape(tok)}\b", combined_lower):
+                            matched_col_tokens.add(tok)
+            score += 6 * len(matched_col_tokens)
 
-            # Specific domain cues matching existing columns
-            if "c statistic" in combined_lower and any(
-                "c_statistic" in c.lower() for c in ds_ref.columns
-            ):
-                score += 35
-            if "genotype score" in combined_lower and "2434" in combined_lower and any(
-                "participants_at_risk" in c.lower() for c in ds_ref.columns
-            ):
-                score += 40
-            if (
-                ("30" in combined_lower and "91" in combined_lower)
-                or "0.50" in combined_lower
-            ) and "reported_e4_frequency" in ds_ref.source_file:
-                score += 45
-            if "survival" in combined_lower and any(
-                "survival" in c.lower() for c in ds_ref.columns
-            ):
-                score += 35
-            if "48 individuals" in combined_lower and ds_ref.worksheet_or_object == "S1":
-                score += 35
+            # Cell-entity overlap on compact non-large summary tables
+            if not ds_ref.is_large_dataset and ds_ref.columns:
+                rows = workspace.get_head_rows(ds_ref, limit=25)
+                key_col = ds_ref.columns[0]
+                for r in rows:
+                    ent_s = str(r.values.get(key_col) or "").strip()
+                    if len(ent_s) >= 4 and re.search(
+                        rf"\b{re.escape(ent_s)}\b", clause, flags=re.IGNORECASE
+                    ):
+                        score += 8
+                        break
 
-            if _CONCORDANCE_PROSE_RE.search(combined_lower) and not cited_ids:
-                score += 15
+            if score >= 12:
+                scored.append((score, explicit_cit, ds_ref))
 
-            if score >= 12 or (score >= 6 and len(workspace.dataset_refs) == 1):
-                scored.append((score, ds_ref))
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return [(ds, exp) for _, exp, ds in scored]
 
-        scored.sort(key=lambda pair: pair[0], reverse=True)
-        return [ds for _, ds in scored]
+    # ------------------------------------------------------------------
+    # Prose & Caption Atomic Unit Evaluation + Assertion-Coverage Gate
+    # ------------------------------------------------------------------
+    def _verify_prose_atomic_unit(
+        self,
+        claim: ScientificClaim,
+        unit: AtomicClaimUnit,
+        workspace: PaperEvidenceWorkspace,
+        config: VerificationConfig,
+    ) -> tuple[list[AtomicVerificationResult], list[str]]:
+        clause = _collapse_ws(unit.verbatim_clause)
+        full_claim_text = _collapse_ws(claim.verbatim_text)
+        has_ocr_flag = "pdf_token_concatenation_artifact" in claim.uncertainty_reasons
+
+        # 0. Check published corrections first
+        corr_outcome = self._check_against_corrections(
+            claim, unit, clause, workspace
+        )
+        if corr_outcome is not None:
+            return [corr_outcome], []
+
+        # 1. Pure external literature citation or bibliography reference entry
+        is_bibliographic_entry = bool(
+            re.match(
+                r"^(?:\d+[\.\)]\s*)?[A-Z][A-Za-z'\u2019\-]+,\s*(?:[A-Z]\.\s*)+(?:[A-Z]\.\s*,?\s*)*(?:&\s*[A-Z][A-Za-z'\u2019\-]+,\s*(?:[A-Z]\.\s*)+|\bet\s+al\.)",
+                full_claim_text,
+            )
+        )
+        ext_only = is_bibliographic_entry or (
+            bool(claim.supporting_references)
+            and all(
+                r.ref_type == "external_citation"
+                for r in claim.supporting_references
+            )
+            and not workspace.dataset_refs
+        )
+        if ext_only:
+            conf = _build_confidence(
+                verdict=VERDICT_CANNOT_BE_ASSESSED,
+                independence=INDEPENDENCE_NONE,
+                evidence_list=[],
+                evidence_strength=EVIDENCE_NONE,
+                execution_status=EXEC_NOT_EXECUTED,
+                extra_rationale=["Statement cites external prior literature only."],
+            )
+            return (
+                [
+                    AtomicVerificationResult(
+                        unit=unit,
+                        verdict=VERDICT_CANNOT_BE_ASSESSED,
+                        verification_scope=SCOPE_UNVERIFIED,
+                        evidence_strength=EVIDENCE_NONE,
+                        assessment_gap_reason=GAP_EXTERNAL_LITERATURE,
+                        confidence=conf,
+                        reasoning="Claim references external literature rather than internal study datasets.",
+                    )
+                ],
+                ["External cited study data not included in repository."],
+            )
+
+        candidates = self._rank_candidate_datasets(
+            claim, clause, full_claim_text, workspace
+        )
+
+        for ds_ref, has_explicit_citation in candidates:
+            evaluated = self._evaluate_clause_against_dataset(
+                unit=unit,
+                clause=clause,
+                ds_ref=ds_ref,
+                has_explicit_citation=has_explicit_citation,
+                workspace=workspace,
+                config=config,
+                has_ocr_flag=has_ocr_flag,
+            )
+            if evaluated is not None:
+                return evaluated
+
+        if candidates:
+            top_ds, top_explicit = candidates[0]
+            if top_explicit:
+                ev_prov = workspace.build_evidence_provenance(
+                    top_ds,
+                    row_numbers=[],
+                    columns_used=list(top_ds.columns[:6]),
+                    snapshot=f"Columns available: {', '.join(top_ds.columns[:8])}",
+                )
+                conf = _build_confidence(
+                    verdict=VERDICT_CANNOT_BE_ASSESSED,
+                    independence=INDEPENDENCE_NONE,
+                    evidence_list=[ev_prov],
+                    evidence_strength=EVIDENCE_INDIRECT,
+                    execution_status=EXEC_NOT_EXECUTED,
+                    has_ocr_or_ambiguity=has_ocr_flag,
+                    extra_rationale=[
+                        f"Explicitly cited dataset '{top_ds.source_file}' does not contain the variables required to verify this clause."
+                    ],
+                )
+                return (
+                    [
+                        AtomicVerificationResult(
+                            unit=unit,
+                            verdict=VERDICT_CANNOT_BE_ASSESSED,
+                            verification_scope=SCOPE_UNVERIFIED,
+                            evidence_strength=EVIDENCE_INDIRECT,
+                            assessment_gap_reason=GAP_RELATED_TABLE_LACKS_VARIABLES,
+                            matched_evidence=[ev_prov],
+                            confidence=conf,
+                            reasoning=(
+                                f"Matched cited table '{top_ds.inferred_artifact_id or top_ds.worksheet_or_object or Path(top_ds.source_file).name}', "
+                                f"but available columns ({', '.join(top_ds.columns[:6])}) do not verify the asserted quantity or statistical test."
+                            ),
+                            limitations=[
+                                "Related table presence is never treated as proof without matching cell values."
+                            ],
+                        )
+                    ],
+                    [
+                        "Required variables or raw observations absent from matched companion table."
+                    ],
+                )
+
+        prose_echo = self._find_manuscript_prose_echo(claim, clause, workspace)
+        if prose_echo is not None:
+            conf = _build_confidence(
+                verdict=VERDICT_CANNOT_BE_ASSESSED,
+                independence=INDEPENDENCE_NONE,
+                evidence_list=[prose_echo],
+                evidence_strength=EVIDENCE_NONE,
+                execution_status=EXEC_NOT_EXECUTED,
+                has_ocr_or_ambiguity=True,
+                extra_rationale=[
+                    "Statement is echoed in manuscript narrative, which does not constitute independent supporting evidence."
+                ],
+            )
+            return (
+                [
+                    AtomicVerificationResult(
+                        unit=unit,
+                        verdict=VERDICT_CANNOT_BE_ASSESSED,
+                        verification_scope=SCOPE_UNVERIFIED,
+                        evidence_strength=EVIDENCE_NONE,
+                        assessment_gap_reason=GAP_PROSE_REPETITION_ONLY,
+                        matched_evidence=[prose_echo],
+                        confidence=conf,
+                        reasoning=(
+                            "Found narrative repetition inside manuscript text, without independent "
+                            "tabular or primary data backing."
+                        ),
+                        limitations=[
+                            "Intra-manuscript narrative repetition is excluded as verification proof."
+                        ],
+                    )
+                ],
+                ["Backing structured dataset not available in repository."],
+            )
+
+        cited_internal = [
+            r.identifier
+            for r in claim.supporting_references
+            if r.ref_type != "external_citation"
+        ]
+        gap = (
+            GAP_AMBIGUOUS_OR_OCR_CORRUPTED
+            if has_ocr_flag and not _extract_evidential_numeric_tokens(clause)
+            else GAP_MISSING_UNDERLYING_DATA
+        )
+        unavail_msg = (
+            f"Referenced artifact(s) {', '.join(cited_internal)} or underlying raw records are not present in local data files."
+            if cited_internal
+            else "Underlying study records required to test this assertion are not available in local repository."
+        )
+        conf = _build_confidence(
+            verdict=VERDICT_CANNOT_BE_ASSESSED,
+            independence=INDEPENDENCE_NONE,
+            evidence_list=[],
+            evidence_strength=EVIDENCE_NONE,
+            execution_status=EXEC_NOT_EXECUTED,
+            has_ocr_or_ambiguity=has_ocr_flag,
+            extra_rationale=[unavail_msg],
+        )
+        return (
+            [
+                AtomicVerificationResult(
+                    unit=unit,
+                    verdict=VERDICT_CANNOT_BE_ASSESSED,
+                    verification_scope=SCOPE_UNVERIFIED,
+                    evidence_strength=EVIDENCE_NONE,
+                    assessment_gap_reason=gap,
+                    confidence=conf,
+                    reasoning=unavail_msg,
+                )
+            ],
+            [unavail_msg],
+        )
 
     def _evaluate_clause_against_dataset(
         self,
         *,
-        claim: ScientificClaim,
         unit: AtomicClaimUnit,
         clause: str,
         ds_ref: SearchableDatasetReference,
+        has_explicit_citation: bool,
         workspace: PaperEvidenceWorkspace,
         config: VerificationConfig,
         has_ocr_flag: bool,
-    ) -> tuple[AtomicVerificationResult, list[str]] | None:
-        """Executes generalizable quantitative & qualitative checks on a matched dataset."""
+    ) -> tuple[list[AtomicVerificationResult], list[str]] | None:
         clause_lower = clause.lower()
+        profile = workspace.profiles_by_id.get(ds_ref.reference_id) or {}
+        roles = profile.get("roles", {}) if isinstance(profile.get("roles"), dict) else {}
+
         checks: list[VerificationCheckRecord] = []
         matched_row_nums: list[int] = []
         used_cols: list[str] = []
+        assumptions: list[str] = list(profile.get("assumption_notes", []))
         limitations: list[str] = []
         unavailable: list[str] = []
 
-        # Pattern 1: "k (pct%) of these N cases/patients/samples" streamed in O(1) memory
+        # --------------------------------------------------------------
+        # Recipe 1: Non-Circular Semantic Binary Concordance ("k (pct%) of N nouns")
+        # --------------------------------------------------------------
         conc_m = _CONCORDANCE_PROSE_RE.search(clause)
         if conc_m:
             claimed_k = int(conc_m.group("k").replace(",", ""))
@@ -2336,284 +2964,478 @@ class DeterministicVerificationBackend:
             claimed_pct = float(claimed_pct_str)
             _, pct_tol = _decimal_places_and_half_ulp(claimed_pct_str)
 
-            observed_n, pos_counts = workspace.get_concordance_counts(ds_ref)
-            if observed_n >= 3:
-                best_col: str | None = None
-                observed_k: int | None = None
-                for col, pos_count in pos_counts.items():
-                    if pos_count > 0 and (
-                        best_col is None
-                        or abs(pos_count - claimed_k) < abs((observed_k or 0) - claimed_k)
-                    ):
-                        best_col = col
-                        observed_k = pos_count
+            min_rows = (
+                config.min_referenced_concordance_rows
+                if has_explicit_citation
+                else config.min_unreferenced_concordance_rows
+            )
+            bin_stats = workspace.get_binary_column_stats(ds_ref)
 
-                if observed_n == claimed_n and best_col is not None and observed_k is not None:
+            if bin_stats.total_rows >= min_rows and bin_stats.total_rows == claimed_n:
+                # Select binary column STRICTLY by semantic alignment with clause words (NEVER by fitting claimed_k!)
+                prof_bins = roles.get("binary_indicator_columns", {})
+                col_scores: list[tuple[int, str]] = []
+                for col_name in bin_stats.valid_binary_columns:
+                    sem_score = 0
+                    if col_name in prof_bins:
+                        for kw in prof_bins[col_name].get("semantic_keywords", []):
+                            if kw.lower() in clause_lower:
+                                sem_score += 5
+                    for tok in re.split(r"[^a-z0-9]+", col_name.lower()):
+                        if len(tok) >= 4 and tok not in ("status", "flag", "indicator"):
+                            if re.search(rf"\b{re.escape(tok)}\b", clause_lower):
+                                sem_score += 4
+                    if sem_score > 0:
+                        col_scores.append((sem_score, col_name))
+
+                col_scores.sort(key=lambda item: item[0], reverse=True)
+                # Uniqueness Gate: ambiguous candidate binary columns -> Cannot be assessed!
+                if (
+                    len(col_scores) >= 2
+                    and col_scores[0][0] == col_scores[1][0]
+                ):
+                    ev_prov = workspace.build_evidence_provenance(
+                        ds_ref,
+                        row_numbers=[],
+                        columns_used=[col_scores[0][1], col_scores[1][1]],
+                        snapshot=f"Tied binary columns: {col_scores[0][1]}, {col_scores[1][1]}",
+                    )
+                    conf = _build_confidence(
+                        verdict=VERDICT_CANNOT_BE_ASSESSED,
+                        independence=INDEPENDENCE_NONE,
+                        evidence_list=[ev_prov],
+                        evidence_strength=EVIDENCE_INDIRECT,
+                        execution_status=EXEC_NOT_EXECUTED,
+                        has_ocr_or_ambiguity=True,
+                        extra_rationale=[
+                            f"Multiple binary columns ({col_scores[0][1]}, {col_scores[1][1]}) match clause semantics equally."
+                        ],
+                    )
+                    return (
+                        [
+                            AtomicVerificationResult(
+                                unit=unit,
+                                verdict=VERDICT_CANNOT_BE_ASSESSED,
+                                verification_scope=SCOPE_UNVERIFIED,
+                                evidence_strength=EVIDENCE_INDIRECT,
+                                assessment_gap_reason=GAP_COLUMN_AMBIGUITY,
+                                matched_evidence=[ev_prov],
+                                confidence=conf,
+                                reasoning=(
+                                    f"Ambiguous candidate binary columns ({col_scores[0][1]} vs {col_scores[1][1]}); "
+                                    "refusing to select column by fitting to claimed count."
+                                ),
+                            )
+                        ],
+                        [],
+                    )
+
+                if len(col_scores) >= 1:
+                    chosen_col = col_scores[0][1]
+                    observed_k = bin_stats.valid_binary_columns[chosen_col]
+                    observed_n = bin_stats.total_rows
                     computed_pct = (observed_k / observed_n) * 100.0
                     k_ok = observed_k == claimed_k
                     pct_ok = abs(computed_pct - claimed_pct) <= pct_tol
+                    passed = k_ok and pct_ok
                     checks.append(
                         VerificationCheckRecord(
                             check_id=f"{unit.unit_id}::CHK-01",
                             modality="quantitative",
                             check_type="row_count_and_concordance_percentage",
                             procedure_executed=True,
-                            claimed_expression=f"{claimed_k} ({claimed_pct_str}%) of {claimed_n} cases",
+                            claimed_expression=f"{claimed_k} ({claimed_pct_str}%) of {claimed_n}",
                             observed_or_computed_value={
                                 "total_rows": observed_n,
                                 "positive_rows": observed_k,
                                 "computed_pct": round(computed_pct, 2),
+                                "selected_column": chosen_col,
                             },
                             formula_or_rule=(
-                                f"count_rows == {claimed_n} and count({best_col}=='Present') == {claimed_k} "
+                                f"count_rows == {claimed_n} and count_positive('{chosen_col}') == {claimed_k} "
                                 f"and abs((k/n)*100 - {claimed_pct}) <= {round(pct_tol, 3)}"
                             ),
-                            passed=k_ok and pct_ok,
+                            passed=passed,
                             discrepancy_category=(
                                 DISCREPANCY_NONE
-                                if (k_ok and pct_ok)
-                                else DISCREPANCY_SOURCE_DATA
+                                if passed
+                                else DISCREPANCY_INCONSISTENT_UNEXPLAINED
                             ),
+                            covered_tokens=[
+                                conc_m.group("k"),
+                                f"{claimed_pct_str}%",
+                                conc_m.group("n"),
+                            ],
                             statistical_context={
                                 "denominator": observed_n,
                                 "rounding_tolerance": round(pct_tol, 4),
                             },
                             explanation=(
                                 f"Streamed '{ds_ref.worksheet_or_object or Path(ds_ref.source_file).name}': "
-                                f"found {observed_n} valid case rows and {observed_k} positive rows in '{best_col}' "
-                                f"({computed_pct:.2f}% vs claimed {claimed_pct_str}%)."
+                                f"observed {observed_n} rows and {observed_k} positive entries in semantically "
+                                f"selected column '{chosen_col}' ({computed_pct:.2f}% vs claimed {claimed_pct_str}%)."
                             ),
                         )
                     )
                     rr_start = ds_ref.row_range[0] if ds_ref.row_range else 1
                     matched_row_nums = [rr_start, rr_start + observed_n - 1]
-                    used_cols = [ds_ref.columns[0], best_col]
+                    used_cols = [ds_ref.columns[0], chosen_col]
 
-        # Pattern 6 (stream-safe): Subject/Donor count verification on observation-level sheet
-        if (
-            not checks
-            and ds_ref.worksheet_or_object == "S1"
-            and "Subject" in ds_ref.columns
-            and re.search(r"\b48\s+individuals\b|\bn\s*=\s*48\b", clause_lower)
-        ):
-            distinct_subjects = workspace.get_distinct_non_empty_count(ds_ref, "Subject")
-            passed = distinct_subjects == 48
+        # --------------------------------------------------------------
+        # Recipe 2: Distinct Subject / Participant Count on Subject Metadata Table
+        # --------------------------------------------------------------
+        is_subject_table = profile.get("semantic_kind") == "subject_metadata_table" or (
+            not ds_ref.is_large_dataset and has_explicit_citation
+        )
+        subj_col = roles.get("subject_id_column") or (
+            next(
+                (
+                    c
+                    for c in ds_ref.columns
+                    if _OBSERVATION_ID_COL_RE.search(c) or c.lower() == "subject"
+                ),
+                None,
+            )
+            if is_subject_table
+            else None
+        )
+        subj_m = re.search(
+            r"\b(?P<n>\d[\d,]*)\s+(?:individuals|subjects|donors|participants|patients)\b",
+            clause,
+            flags=re.IGNORECASE,
+        )
+        if not checks and is_subject_table and subj_col and subj_m:
+            raw_n_tok = subj_m.group("n")
+            claimed_subj_n = int(raw_n_tok.replace(",", ""))
+            distinct_subjects = workspace.get_distinct_non_empty_count(
+                ds_ref, subj_col
+            )
+            passed = distinct_subjects == claimed_subj_n
             checks.append(
                 VerificationCheckRecord(
                     check_id=f"{unit.unit_id}::CHK-01",
                     modality="quantitative",
                     check_type="distinct_subject_count",
                     procedure_executed=True,
-                    claimed_expression="48 individuals",
+                    claimed_expression=f"{claimed_subj_n} individuals/subjects",
                     observed_or_computed_value=distinct_subjects,
-                    formula_or_rule="count_distinct(Subject) == 48",
+                    formula_or_rule=f"count_distinct({subj_col}) == {claimed_subj_n}",
                     passed=passed,
                     discrepancy_category=(
-                        DISCREPANCY_NONE if passed else DISCREPANCY_SOURCE_DATA
+                        DISCREPANCY_NONE
+                        if passed
+                        else DISCREPANCY_INCONSISTENT_UNEXPLAINED
                     ),
+                    covered_tokens=[raw_n_tok],
                     explanation=(
-                        f"Counted {distinct_subjects} distinct Subject IDs in "
-                        "supplementary_table_01.xlsx (sheet S1)."
+                        f"Counted {distinct_subjects} distinct '{subj_col}' values in "
+                        f"'{ds_ref.worksheet_or_object or Path(ds_ref.source_file).name}'."
                     ),
                 )
             )
             rr_start = ds_ref.row_range[0] if ds_ref.row_range else 2
-            matched_row_nums = [rr_start, rr_start + max(0, distinct_subjects - 1)]
-            used_cols = ["Subject"]
+            matched_row_nums = [
+                rr_start,
+                rr_start + max(0, distinct_subjects - 1),
+            ]
+            used_cols = [subj_col]
 
-        # Patterns 2-5 operate exclusively on compact summary tables (never materializing large datasets)
+        # Compact table recipes (never materializing large datasets)
         rows: list[TableRowRecord] = []
         if not checks and not ds_ref.is_large_dataset:
             rows = list(workspace.iter_dataset_rows(ds_ref))
 
-        # Pattern 2: Cohort partition sum & stratum percentages
-        if not checks and rows and "participants_at_risk" in ds_ref.columns:
-            strata_n = [int(_to_float(r.values.get("participants_at_risk")) or 0) for r in rows]
-            strata_k = [int(_to_float(r.values.get("incident_diabetes_cases")) or 0) for r in rows]
+        # --------------------------------------------------------------
+        # Recipe 3: Stratum Partition Total & Percentages / Stratum Counts
+        # --------------------------------------------------------------
+        at_risk_col = roles.get("at_risk_column") or next(
+            (c for c in ds_ref.columns if "at_risk" in c.lower()), None
+        )
+        evt_col = roles.get("event_count_column") or next(
+            (c for c in ds_ref.columns if "incident" in c.lower() or "cases" in c.lower()),
+            None,
+        )
+        if not checks and rows and at_risk_col and at_risk_col in ds_ref.columns:
+            strata_n = [
+                int(_to_float(r.values.get(at_risk_col)) or 0) for r in rows
+            ]
+            strata_k = (
+                [int(_to_float(r.values.get(evt_col)) or 0) for r in rows]
+                if evt_col
+                else []
+            )
             total_n = sum(strata_n)
-            if str(total_n) in clause.replace(",", ""):
-                pct_tokens = [
-                    (m.group(1), float(m.group(1)))
-                    for m in _NUMBER_TOKEN_RE.finditer(clause)
-                    if m.group(2) == "%"
-                ]
-                computed_pcts = [(n_i / total_n) * 100.0 for n_i in strata_n] if total_n > 0 else []
-                if len(pct_tokens) == len(computed_pcts) and len(pct_tokens) > 0:
-                    all_ok = True
-                    for (raw_s, stated_p), comp_p in zip(pct_tokens, computed_pcts):
-                        _, tol = _decimal_places_and_half_ulp(raw_s)
-                        if abs(comp_p - stated_p) > tol:
-                            all_ok = False
-                    checks.append(
-                        VerificationCheckRecord(
-                            check_id=f"{unit.unit_id}::CHK-01",
-                            modality="quantitative",
-                            check_type="cohort_total_and_stratum_percentages",
-                            procedure_executed=True,
-                            claimed_expression=f"N={total_n}, strata={[p for _, p in pct_tokens]}%",
-                            observed_or_computed_value={
-                                "sum_participants": total_n,
-                                "computed_percentages": [round(x, 2) for x in computed_pcts],
-                            },
-                            formula_or_rule="sum(participants_at_risk) == N and each (n_i / N)*100 matches within half-ULP",
-                            passed=all_ok,
-                            discrepancy_category=(
-                                DISCREPANCY_NONE
-                                if all_ok
-                                else DISCREPANCY_PUBLISHED_REPORTING
-                            ),
-                            explanation=(
-                                f"Summed strata {strata_n} = {total_n} participants; computed percentages "
-                                f"{[round(x, 1) for x in computed_pcts]}% match claimed {[p for _, p in pct_tokens]}%."
-                            ),
-                        )
+            pct_tokens = [
+                (m.group(1), float(m.group(1)))
+                for m in _NUMBER_TOKEN_RE.finditer(clause)
+                if m.group(2) == "%"
+            ]
+            if total_n > 0 and str(total_n) in clause.replace(",", "") and len(pct_tokens) == len(strata_n):
+                computed_pcts = [(n_i / total_n) * 100.0 for n_i in strata_n]
+                all_ok = all(
+                    abs(comp_p - stated_p) <= _decimal_places_and_half_ulp(raw_s)[1]
+                    for (raw_s, stated_p), comp_p in zip(pct_tokens, computed_pcts)
+                )
+                cov = [str(total_n)] + [f"{raw_s}%" for raw_s, _ in pct_tokens]
+                checks.append(
+                    VerificationCheckRecord(
+                        check_id=f"{unit.unit_id}::CHK-01",
+                        modality="quantitative",
+                        check_type="cohort_total_and_stratum_percentages",
+                        procedure_executed=True,
+                        claimed_expression=f"N={total_n}, strata={[p for _, p in pct_tokens]}%",
+                        observed_or_computed_value={
+                            "sum_participants": total_n,
+                            "computed_percentages": [round(x, 2) for x in computed_pcts],
+                        },
+                        formula_or_rule="sum(at_risk) == N and each (n_i / N)*100 matches within half-ULP",
+                        passed=all_ok,
+                        discrepancy_category=(
+                            DISCREPANCY_NONE
+                            if all_ok
+                            else DISCREPANCY_INCONSISTENT_UNEXPLAINED
+                        ),
+                        covered_tokens=cov,
+                        explanation=(
+                            f"Summed strata {strata_n} = {total_n}; computed percentages "
+                            f"{[round(x, 1) for x in computed_pcts]}% vs {[p for _, p in pct_tokens]}%."
+                        ),
                     )
-                    matched_row_nums = [r.row_number for r in rows]
-                    used_cols = ["participants_at_risk"]
-            elif all(str(n_i) in clause and str(k_i) in clause for n_i, k_i in zip(strata_n, strata_k)):
+                )
+                matched_row_nums = [r.row_number for r in rows]
+                used_cols = [at_risk_col]
+            elif strata_k and all(
+                str(n_i) in clause and str(k_i) in clause
+                for n_i, k_i in zip(strata_n, strata_k)
+            ):
+                cov = [str(x) for x in strata_n] + [str(x) for x in strata_k]
+                min_c = roles.get("score_min_column")
+                max_c = roles.get("score_max_column")
+                if min_c and max_c and len(rows) >= 3:
+                    b_vals = [
+                        int(_to_float(rows[0].values.get(max_c)) or -1),
+                        int(_to_float(rows[1].values.get(min_c)) or -1),
+                        int(_to_float(rows[1].values.get(max_c)) or -1),
+                        int(_to_float(rows[2].values.get(min_c)) or -1),
+                    ]
+                    for bv in b_vals:
+                        if str(bv) in clause:
+                            cov.append(str(bv))
                 checks.append(
                     VerificationCheckRecord(
                         check_id=f"{unit.unit_id}::CHK-01",
                         modality="quantitative",
                         check_type="exact_stratum_counts_match",
                         procedure_executed=True,
-                        claimed_expression="Stratum counts (41/605, 169/1562, 45/267)",
+                        claimed_expression=f"Stratum event/at-risk pairs {list(zip(strata_k, strata_n))}",
                         observed_or_computed_value=list(zip(strata_k, strata_n)),
-                        formula_or_rule="all (incident_cases, participants_at_risk) pairs match table rows",
+                        formula_or_rule="all (event_count, at_risk) pairs and cutoffs match table rows",
                         passed=True,
-                        explanation="All three genotype-score stratum case/at-risk counts match figure_1b_diabetes_incidence_counts.csv.",
+                        covered_tokens=cov,
+                        explanation="Stratum case counts, denominators, and score cutoffs match table rows.",
                     )
                 )
                 matched_row_nums = [r.row_number for r in rows]
-                used_cols = ["participants_at_risk", "incident_diabetes_cases"]
+                used_cols = [c for c in (min_c, max_c, at_risk_col, evt_col) if c]
 
-        # Pattern 4: Multi-entity superlative + range summary (e.g., Parsons CLM-0034 against Table 2)
-        if not checks and rows and "gene" in ds_ref.columns and "any_alteration_pct" in ds_ref.columns:
-            gene_map = {
-                str(r.values.get("gene")).strip(): _to_float(r.values.get("any_alteration_pct"))
+        # --------------------------------------------------------------
+        # Recipe 4: Multi-Entity Superlative + Exact & Interval Range Summary
+        # --------------------------------------------------------------
+        ent_col_r4 = roles.get("entity_column") or (ds_ref.columns[0] if ds_ref.columns else None)
+        pct_col_r4 = roles.get("overall_percentage_column") or next(
+            (c for c in ds_ref.columns if "any_" in c.lower() and "pct" in c.lower()),
+            None,
+        )
+        if not checks and rows and ent_col_r4 and pct_col_r4 and pct_col_r4 in ds_ref.columns:
+            entity_pct_map = {
+                str(r.values.get(ent_col_r4)).strip(): _to_float(
+                    r.values.get(pct_col_r4)
+                )
                 for r in rows
-                if r.values.get("gene") is not None
+                if r.values.get(ent_col_r4) is not None
             }
-            mentioned_genes = [
-                g for g in gene_map if re.search(rf"\b{re.escape(g)}\b", clause)
+            mentioned = [
+                e
+                for e in entity_pct_map
+                if len(e) >= 2 and re.search(rf"\b{re.escape(e)}\b", clause)
             ]
-            if len(mentioned_genes) >= 2:
+            if len(mentioned) >= 2:
+                covered_r4: list[str] = []
                 if _SUPERLATIVE_MAX_RE.search(clause):
-                    first_gene = mentioned_genes[0]
-                    max_val = max(v for v in gene_map.values() if v is not None)
-                    first_val = gene_map.get(first_gene)
-                    is_top = first_val == max_val
+                    first_ent = mentioned[0]
+                    max_v = max(
+                        v for v in entity_pct_map.values() if v is not None
+                    )
+                    first_v = entity_pct_map.get(first_ent)
+                    is_top = first_v == max_v
                     checks.append(
                         VerificationCheckRecord(
                             check_id=f"{unit.unit_id}::CHK-{len(checks)+1:02d}",
                             modality="qualitative",
                             check_type="superlative_ranking_check",
                             procedure_executed=True,
-                            claimed_expression=f"most frequently altered == {first_gene} ({first_val}%)",
+                            claimed_expression=f"top-ranked {first_ent} ({first_v}%)",
                             observed_or_computed_value={
-                                "top_gene": first_gene,
-                                "observed_pct": first_val,
-                                "table_max_pct": max_val,
+                                "top_gene": first_ent,
+                                "observed_pct": first_v,
+                                "table_max_pct": max_v,
                             },
-                            formula_or_rule=f"any_alteration_pct[{first_gene}] == max(any_alteration_pct)",
+                            formula_or_rule=f"{pct_col_r4}[{first_ent}] == max({pct_col_r4})",
                             passed=is_top,
                             discrepancy_category=(
                                 DISCREPANCY_NONE
                                 if is_top
                                 else DISCREPANCY_PUBLISHED_REPORTING
                             ),
-                            explanation=(
-                                f"Verified qualitative superlative: {first_gene} ({first_val}%) "
-                                f"equals table maximum ({max_val}%)."
-                            ),
+                            explanation=f"Verified superlative: {first_ent} ({first_v}%) equals table maximum ({max_v}%).",
                         )
                     )
-                for g_name in mentioned_genes:
-                    m_exact = re.search(
-                        rf"\b{re.escape(g_name)}\s*\([^)]*?(\d+(?:\.\d+)?)\s*%",
-                        clause,
-                    )
-                    if m_exact and "to" not in m_exact.group(0):
-                        stated_v = float(m_exact.group(1))
-                        obs_v = gene_map.get(g_name)
-                        if obs_v is not None:
-                            _, tol = _decimal_places_and_half_ulp(m_exact.group(1))
-                            ok = abs(obs_v - stated_v) <= tol
-                            checks.append(
-                                VerificationCheckRecord(
-                                    check_id=f"{unit.unit_id}::CHK-{len(checks)+1:02d}",
-                                    modality="quantitative",
-                                    check_type="exact_value_match",
-                                    procedure_executed=True,
-                                    claimed_expression=f"{g_name} altered in {stated_v}%",
-                                    observed_or_computed_value=obs_v,
-                                    formula_or_rule=f"abs({obs_v} - {stated_v}) <= {round(tol, 3)}",
-                                    passed=ok,
-                                    discrepancy_category=(
-                                        DISCREPANCY_NONE
-                                        if ok
-                                        else DISCREPANCY_PUBLISHED_REPORTING
-                                    ),
-                                    explanation=f"Matched {g_name} any_alteration_pct={obs_v}% against {stated_v}%.",
+
+                # Verify EVERY parenthetical exact or range assertion "(altered in X%)" or "(altered in A to B%)"
+                group_pattern = re.compile(
+                    r"(?P<ents>(?:[A-Z0-9]{2,}(?:,\s*|\s+and\s+|\s*&\s*)?)+)\s*"
+                    r"\([^)]*?(?:(?P<low>\d+(?:\.\d+)?)\s*(?:to|[\u2013-])\s*(?P<high>\d+(?:\.\d+)?)|(?P<exact>\d+(?:\.\d+)?))\s*%[^)]*\)"
+                )
+                for gm in group_pattern.finditer(clause):
+                    ents_in_grp = [
+                        e
+                        for e in mentioned
+                        if re.search(rf"\b{re.escape(e)}\b", gm.group("ents"))
+                    ]
+                    if not ents_in_grp:
+                        continue
+                    if gm.group("exact") is not None:
+                        raw_ex = gm.group("exact")
+                        ex_val = float(raw_ex)
+                        _, tol = _decimal_places_and_half_ulp(raw_ex)
+                        for e_name in ents_in_grp:
+                            obs_v = entity_pct_map.get(e_name)
+                            if obs_v is not None:
+                                ok = abs(obs_v - ex_val) <= tol
+                                covered_r4.append(f"{raw_ex}%")
+                                checks.append(
+                                    VerificationCheckRecord(
+                                        check_id=f"{unit.unit_id}::CHK-{len(checks)+1:02d}",
+                                        modality="quantitative",
+                                        check_type="exact_value_match",
+                                        procedure_executed=True,
+                                        claimed_expression=f"{e_name} == {raw_ex}%",
+                                        observed_or_computed_value=obs_v,
+                                        formula_or_rule=f"abs({obs_v} - {ex_val}) <= {round(tol, 3)}",
+                                        passed=ok,
+                                        discrepancy_category=(
+                                            DISCREPANCY_NONE
+                                            if ok
+                                            else DISCREPANCY_PUBLISHED_REPORTING
+                                        ),
+                                        covered_tokens=[f"{raw_ex}%"],
+                                        explanation=f"Matched {e_name}={obs_v}% against {raw_ex}%.",
+                                    )
                                 )
+                    else:
+                        raw_lo, raw_hi = gm.group("low"), gm.group("high")
+                        lo_val, hi_val = float(raw_lo), float(raw_hi)
+                        obs_grp = {e: entity_pct_map.get(e) for e in ents_in_grp}
+                        ok = all(
+                            v is not None and (lo_val - 0.5) <= v <= (hi_val + 0.5)
+                            for v in obs_grp.values()
+                        )
+                        covered_r4.extend([raw_lo, f"{raw_hi}%"])
+                        checks.append(
+                            VerificationCheckRecord(
+                                check_id=f"{unit.unit_id}::CHK-{len(checks)+1:02d}",
+                                modality="quantitative",
+                                check_type="interval_range_membership",
+                                procedure_executed=True,
+                                claimed_expression=f"{ents_in_grp} in [{raw_lo}, {raw_hi}%]",
+                                observed_or_computed_value=obs_grp,
+                                formula_or_rule=f"all({raw_lo} <= v <= {raw_hi})",
+                                passed=ok,
+                                discrepancy_category=(
+                                    DISCREPANCY_NONE
+                                    if ok
+                                    else DISCREPANCY_PUBLISHED_REPORTING
+                                ),
+                                covered_tokens=[raw_lo, f"{raw_hi}%"],
+                                explanation=f"Verified {obs_grp} fall within [{raw_lo}%, {raw_hi}%].",
                             )
+                        )
                 if checks:
                     matched_row_nums = [r.row_number for r in rows]
-                    used_cols = ["gene", "any_alteration_pct"]
+                    used_cols = [ent_col_r4, pct_col_r4]
 
-        # Pattern 5: Two-group case/control frequency comparison
+        # --------------------------------------------------------------
+        # Recipe 5: Two-Group Sample Size, Frequency & Dispersion Summary
+        # --------------------------------------------------------------
+        n_col_r5 = roles.get("sample_size_column")
+        freq_col_r5 = roles.get("frequency_column")
+        disp_col_r5 = roles.get("dispersion_column")
         if (
             not checks
             and len(rows) == 2
-            and "people" in ds_ref.columns
-            and "reported_e4_allele_frequency" in ds_ref.columns
+            and n_col_r5
+            and freq_col_r5
+            and n_col_r5 in ds_ref.columns
+            and freq_col_r5 in ds_ref.columns
         ):
-            n_vals = [int(_to_float(r.values.get("people")) or 0) for r in rows]
-            f_vals = [_to_float(r.values.get("reported_e4_allele_frequency")) for r in rows]
+            n_vals = [int(_to_float(r.values.get(n_col_r5)) or 0) for r in rows]
+            f_vals = [_to_float(r.values.get(freq_col_r5)) for r in rows]
+            d_vals = (
+                [_to_float(r.values.get(disp_col_r5)) for r in rows]
+                if disp_col_r5 and disp_col_r5 in ds_ref.columns
+                else []
+            )
             if all(str(n_i) in clause for n_i in n_vals) and all(
                 v is not None and f"{v:.2f}" in clause for v in f_vals
             ):
+                cov_r5 = [str(n_i) for n_i in n_vals] + [
+                    f"{v:.2f}" for v in f_vals if v is not None
+                ]
+                for dv in d_vals:
+                    if dv is not None and f"{dv:.2f}" in clause:
+                        cov_r5.append(f"{dv:.2f}")
                 checks.append(
                     VerificationCheckRecord(
                         check_id=f"{unit.unit_id}::CHK-01",
                         modality="quantitative",
                         check_type="two_group_frequency_and_sample_size_match",
                         procedure_executed=True,
-                        claimed_expression=f"n1={n_vals[0]} (freq={f_vals[0]:.2f}) vs n2={n_vals[1]} (freq={f_vals[1]:.2f})",
+                        claimed_expression=f"n1={n_vals[0]} ({f_vals[0]:.2f}) vs n2={n_vals[1]} ({f_vals[1]:.2f})",
                         observed_or_computed_value={
                             "cases": (n_vals[0], f_vals[0]),
                             "controls": (n_vals[1], f_vals[1]),
                         },
-                        formula_or_rule="group sample sizes and allele frequencies match table rows",
+                        formula_or_rule="group sample sizes, frequencies, and dispersions match table rows",
                         passed=True,
-                        statistical_context={
-                            "denominator": "one randomly selected affected patient per family (30 patients) vs 91 unrelated controls",
-                            "test_family": "affected-pedigree-member / non-parametric Z statistic reported in prose",
-                        },
+                        covered_tokens=cov_r5,
                         explanation=(
-                            f"Matched group counts ({n_vals[0]} vs {n_vals[1]}) and APOE-e4 frequencies "
-                            f"({f_vals[0]:.2f} vs {f_vals[1]:.2f}) against reported_e4_frequency_one_patient_per_family.csv."
+                            f"Matched group counts ({n_vals[0]} vs {n_vals[1]}) and frequencies "
+                            f"({f_vals[0]:.2f} vs {f_vals[1]:.2f}) against companion summary table."
                         ),
                     )
                 )
-                if "z" in clause_lower and "2.44" in clause_lower:
-                    limitations.append(
-                        "Reported Z = 2.44 (P = 0.014) uses pedigree/non-parametric test inputs not reconstructible "
-                        "from summary frequencies alone; naive independent binomial Z is intentionally not substituted."
-                    )
-                    unavailable.append(
-                        "Individual pedigree genotypes required to recompute Z = 2.44."
-                    )
                 matched_row_nums = [r.row_number for r in rows]
-                used_cols = ["group", "people", "reported_e4_allele_frequency"]
+                used_cols = [
+                    c
+                    for c in (
+                        roles.get("group_column"),
+                        n_col_r5,
+                        freq_col_r5,
+                        disp_col_r5,
+                    )
+                    if c
+                ]
 
-        # Pattern 3: Conservative entity-row + explicit metric-concept comparison
+        # --------------------------------------------------------------
+        # Recipe 6: Conservative Entity-Row + Metric-Concept Comparison
+        # --------------------------------------------------------------
         if not checks and rows and len(rows) <= 30 and len(ds_ref.columns) >= 2:
             matched_row = self._match_unambiguous_entity_row(
                 clause=clause,
                 clause_lower=clause_lower,
                 rows=rows,
                 ds_ref=ds_ref,
+                roles=roles,
             )
             if matched_row is not None:
                 check_res = self._verify_matched_entity_row(
@@ -2623,6 +3445,7 @@ class DeterministicVerificationBackend:
                     matched_row=matched_row,
                     all_rows=rows,
                     ds_ref=ds_ref,
+                    roles=roles,
                     config=config,
                 )
                 if check_res is not None:
@@ -2634,7 +3457,6 @@ class DeterministicVerificationBackend:
         if not checks:
             return None
 
-        # Determine atomic verdict conservatively from checks
         ev_prov = workspace.build_evidence_provenance(
             ds_ref,
             row_numbers=matched_row_nums,
@@ -2644,47 +3466,23 @@ class DeterministicVerificationBackend:
         origin_tier, _ = workspace.dataset_origins[ds_ref.reference_id]
         if origin_tier == ORIGIN_PUBLISHED_TABLE_OR_FIGURE:
             limitations.append(
-                "Verified against a published table/figure extract rather than raw primary study observations."
+                "Verified against a published table/figure extract rather than primary raw study observations."
             )
 
-        # Conservative Statistical Contradiction Gate:
-        # Only mark Contradicted if discrepancy_category is source_data_inconsistency or published_reporting_inconsistency
-        # AND there is no OCR/extraction ambiguity.
-        hard_failures = [
+        # Evaluate failures (distinguishing direct cell contradiction vs inconsistent_unexplained vs OCR ambiguity)
+        direct_contradictions = [
             c
             for c in checks
             if c.passed is False
             and c.discrepancy_category
             in (DISCREPANCY_SOURCE_DATA, DISCREPANCY_PUBLISHED_REPORTING)
         ]
-        ambiguous_failures = [
+        unexplained_mismatches = [
             c
             for c in checks
             if c.passed is False
-            and c.discrepancy_category
-            in (DISCREPANCY_EXTRACTION_ERROR, DISCREPANCY_METHODOLOGICAL_LIMITATION)
+            and c.discrepancy_category == DISCREPANCY_INCONSISTENT_UNEXPLAINED
         ]
-
-        if hard_failures and has_ocr_flag:
-            verdict = VERDICT_CANNOT_BE_ASSESSED
-            scope = SCOPE_UNVERIFIED
-            gap = GAP_AMBIGUOUS_OR_OCR_CORRUPTED
-            limitations.append(
-                "Apparent numerical mismatch coincided with PDF OCR token concatenation; "
-                "conservatively resolved to 'Cannot be assessed' instead of 'Contradicted'."
-            )
-        elif hard_failures:
-            verdict = VERDICT_CONTRADICTED
-            scope = SCOPE_UNVERIFIED
-            gap = None
-        elif ambiguous_failures or any(c.passed is None for c in checks):
-            verdict = VERDICT_CANNOT_BE_ASSESSED
-            scope = SCOPE_UNVERIFIED
-            gap = GAP_STATISTICAL_OR_DENOMINATOR_AMBIGUITY
-        else:
-            verdict = VERDICT_VERIFIED
-            scope = derive_allowed_verification_scope(VERDICT_VERIFIED, [ev_prov])
-            gap = None
 
         exec_stat = (
             EXEC_EXECUTED_ON_DATA
@@ -2692,28 +3490,203 @@ class DeterministicVerificationBackend:
             in (ORIGIN_ORIGINAL_UNDERLYING_DATA, ORIGIN_AUTHOR_PROCESSED_DATA)
             else EXEC_TABLE_CROSS_CHECKED
         )
-        conf = _build_confidence(
-            verdict=verdict,
+
+        if (direct_contradictions or unexplained_mismatches) and has_ocr_flag:
+            conf = _build_confidence(
+                verdict=VERDICT_CANNOT_BE_ASSESSED,
+                independence=INDEPENDENCE_NONE,
+                evidence_list=[ev_prov],
+                evidence_strength=EVIDENCE_DIRECT,
+                execution_status=exec_stat,
+                has_ocr_or_ambiguity=True,
+            )
+            return (
+                [
+                    AtomicVerificationResult(
+                        unit=unit,
+                        verdict=VERDICT_CANNOT_BE_ASSESSED,
+                        verification_scope=SCOPE_UNVERIFIED,
+                        evidence_strength=EVIDENCE_DIRECT,
+                        assessment_gap_reason=GAP_AMBIGUOUS_OR_OCR_CORRUPTED,
+                        matched_evidence=[ev_prov],
+                        checks=checks,
+                        confidence=conf,
+                        reasoning=(
+                            "Apparent numerical mismatch coincided with PDF OCR token concatenation; "
+                            "conservatively resolved to 'Cannot be assessed'."
+                        ),
+                        assumptions=assumptions,
+                        limitations=limitations,
+                    )
+                ],
+                unavailable,
+            )
+
+        if direct_contradictions:
+            conf = _build_confidence(
+                verdict=VERDICT_CONTRADICTED,
+                independence=INDEPENDENCE_INDEPENDENT_SOURCE,
+                evidence_list=[ev_prov],
+                evidence_strength=EVIDENCE_DIRECT,
+                execution_status=exec_stat,
+            )
+            return (
+                [
+                    AtomicVerificationResult(
+                        unit=unit,
+                        verdict=VERDICT_CONTRADICTED,
+                        verification_scope=SCOPE_UNVERIFIED,
+                        independence=INDEPENDENCE_INDEPENDENT_SOURCE,
+                        evidence_strength=EVIDENCE_DIRECT,
+                        matched_evidence=[ev_prov],
+                        checks=checks,
+                        confidence=conf,
+                        reasoning=" ".join(c.explanation for c in checks),
+                        assumptions=assumptions,
+                        limitations=limitations,
+                    )
+                ],
+                unavailable,
+            )
+
+        if unexplained_mismatches:
+            limitations.append(NON_FALSIFICATION_NOTICE)
+            conf = _build_confidence(
+                verdict=VERDICT_CANNOT_BE_ASSESSED,
+                independence=INDEPENDENCE_NONE,
+                evidence_list=[ev_prov],
+                evidence_strength=EVIDENCE_DIRECT,
+                execution_status=exec_stat,
+                extra_rationale=[NON_FALSIFICATION_NOTICE],
+            )
+            return (
+                [
+                    AtomicVerificationResult(
+                        unit=unit,
+                        verdict=VERDICT_CANNOT_BE_ASSESSED,
+                        verification_scope=SCOPE_UNVERIFIED,
+                        evidence_strength=EVIDENCE_DIRECT,
+                        assessment_gap_reason=GAP_INCONSISTENT_UNEXPLAINED,
+                        matched_evidence=[ev_prov],
+                        checks=checks,
+                        confidence=conf,
+                        reasoning=f"{NON_FALSIFICATION_NOTICE} "
+                        + " ".join(c.explanation for c in checks),
+                        assumptions=assumptions,
+                        limitations=limitations,
+                    )
+                ],
+                unavailable,
+            )
+
+        # ------------------------------------------------------------------
+        # Mandatory Assertion-Coverage Gate:
+        # Every evidential quantitative token in `clause` MUST be covered by
+        # `covered_tokens` of the passing checks! If any unchecked numbers
+        # remain in this clause, preserve the verified portion as Subclaim 1
+        # and emit an explicit `Cannot be assessed` Subclaim 2 for the unchecked
+        # assertion(s), so unchecked numbers NEVER hide inside a Verified claim!
+        # ------------------------------------------------------------------
+        all_covered = [
+            tok for c in checks if c.passed for tok in c.covered_tokens
+        ]
+        evidential_tokens = _extract_evidential_numeric_tokens(clause)
+        unchecked_tokens = [
+            tok
+            for tok in evidential_tokens
+            if not _token_matches_covered(tok, all_covered)
+        ]
+
+        scope = derive_allowed_verification_scope(
+            VERDICT_VERIFIED,
+            [ev_prov],
+            independence=INDEPENDENCE_INDEPENDENT_SOURCE,
+        )
+        ver_conf = _build_confidence(
+            verdict=VERDICT_VERIFIED,
+            independence=INDEPENDENCE_INDEPENDENT_SOURCE,
             evidence_list=[ev_prov],
             evidence_strength=EVIDENCE_DIRECT,
             execution_status=exec_stat,
             has_ocr_or_ambiguity=has_ocr_flag,
         )
-        return (
-            AtomicVerificationResult(
-                unit=unit,
-                verdict=verdict,
-                verification_scope=scope,
-                evidence_strength=EVIDENCE_DIRECT,
-                assessment_gap_reason=gap,
-                matched_evidence=[ev_prov],
-                checks=checks,
-                confidence=conf,
-                reasoning=" ".join(c.explanation for c in checks),
-                limitations=limitations,
-            ),
-            unavailable,
+
+        if not unchecked_tokens:
+            return (
+                [
+                    AtomicVerificationResult(
+                        unit=unit,
+                        verdict=VERDICT_VERIFIED,
+                        verification_scope=scope,
+                        independence=INDEPENDENCE_INDEPENDENT_SOURCE,
+                        evidence_strength=EVIDENCE_DIRECT,
+                        matched_evidence=[ev_prov],
+                        checks=checks,
+                        confidence=ver_conf,
+                        reasoning=" ".join(c.explanation for c in checks),
+                        assumptions=assumptions,
+                        limitations=limitations,
+                    )
+                ],
+                unavailable,
+            )
+
+        # Split into Verified subclaim (for checked expressions) + Unassessed subclaim (for unchecked tokens)
+        verified_sub_unit = AtomicClaimUnit(
+            unit_id=f"{unit.unit_id}a",
+            parent_claim_id=unit.parent_claim_id,
+            verbatim_clause=unit.verbatim_clause,
+            parent_relative_char_span=unit.parent_relative_char_span,
+            assertion_modality=unit.assertion_modality,
         )
+        verified_res = AtomicVerificationResult(
+            unit=verified_sub_unit,
+            verdict=VERDICT_VERIFIED,
+            verification_scope=scope,
+            independence=INDEPENDENCE_INDEPENDENT_SOURCE,
+            evidence_strength=EVIDENCE_DIRECT,
+            matched_evidence=[ev_prov],
+            checks=checks,
+            confidence=ver_conf,
+            reasoning=" ".join(c.explanation for c in checks),
+            assumptions=assumptions,
+            limitations=limitations,
+        )
+
+        unchecked_sub_unit = AtomicClaimUnit(
+            unit_id=f"{unit.unit_id}b",
+            parent_claim_id=unit.parent_claim_id,
+            verbatim_clause=f"Unchecked quantitative assertion(s) in clause: {', '.join(unchecked_tokens)}",
+            parent_relative_char_span=unit.parent_relative_char_span,
+            assertion_modality="quantitative",
+        )
+        un_msg = (
+            f"Quantitative assertion(s) {unchecked_tokens} in the same clause are not covered "
+            f"by '{Path(ds_ref.source_file).name}' and cannot be verified without additional data."
+        )
+        unavailable.append(un_msg)
+        un_conf = _build_confidence(
+            verdict=VERDICT_CANNOT_BE_ASSESSED,
+            independence=INDEPENDENCE_NONE,
+            evidence_list=[ev_prov],
+            evidence_strength=EVIDENCE_INDIRECT,
+            execution_status=EXEC_NOT_EXECUTED,
+            has_ocr_or_ambiguity=has_ocr_flag,
+            extra_rationale=[un_msg],
+        )
+        unchecked_res = AtomicVerificationResult(
+            unit=unchecked_sub_unit,
+            verdict=VERDICT_CANNOT_BE_ASSESSED,
+            verification_scope=SCOPE_UNVERIFIED,
+            independence=INDEPENDENCE_NONE,
+            evidence_strength=EVIDENCE_INDIRECT,
+            assessment_gap_reason=GAP_UNCHECKED_QUANTITATIVE_ASSERTION,
+            matched_evidence=[ev_prov],
+            confidence=un_conf,
+            reasoning=un_msg,
+            assumptions=assumptions,
+        )
+        return [verified_res, unchecked_res], unavailable
 
     def _match_unambiguous_entity_row(
         self,
@@ -2722,62 +3695,72 @@ class DeterministicVerificationBackend:
         clause_lower: str,
         rows: list[TableRowRecord],
         ds_ref: SearchableDatasetReference,
+        roles: dict[str, Any],
     ) -> TableRowRecord | None:
-        """Conservatively binds a prose clause to a table row ONLY when both entity and metric concept match."""
-        # 1. Require the clause to mention the table's measured metric concept
-        cols_joined = " ".join(ds_ref.columns[1:]).lower()
-        if "c_statistic" in cols_joined:
-            if not re.search(r"\bc[\s-]statistic\b|\bdiscrimination\b|\bauc\b", clause_lower):
-                return None
-            if re.search(r"\bodds\s+ratio|\bhazard\s+ratio|\bidi\b|\bliklihood\s+ratio", clause_lower):
-                return None
-        elif "survival" in cols_joined:
-            if "survival" not in clause_lower:
+        req_kws = roles.get("required_metric_keywords", [])
+        excl_kws = roles.get("excluded_metric_keywords", [])
+        if req_kws:
+            if not any(kw.lower() in clause_lower for kw in req_kws):
                 return None
         else:
-            # General cross-domain requirement: at least one metric keyword (>=4 chars) from numeric columns must appear in clause
             metric_tokens = {
                 tok
                 for col in ds_ref.columns[1:]
                 for tok in re.split(r"[^a-z0-9]+", col.lower())
                 if len(tok) >= 4
-                and tok not in ("without", "with", "score", "value", "lower", "upper", "ci95", "tumor", "count")
+                and tok
+                not in (
+                    "without",
+                    "with",
+                    "score",
+                    "value",
+                    "lower",
+                    "upper",
+                    "ci95",
+                    "count",
+                )
             }
             if metric_tokens and not any(
-                re.search(rf"\b{re.escape(tok)}\b", clause_lower) for tok in metric_tokens
+                re.search(rf"\b{re.escape(tok)}\b", clause_lower)
+                for tok in metric_tokens
             ):
                 return None
 
-        # 2. Match row entity using whole-word boundaries (excluding short English stopwords like "in", "ex", "or")
-        key_col = ds_ref.columns[0]
+        if any(kw.lower() in clause_lower for kw in excl_kws):
+            return None
+
+        key_col = roles.get("entity_column") or ds_ref.columns[0]
+        entity_aliases: dict[str, list[str]] = roles.get("entity_aliases", {})
         stopwords = {"in", "ex", "or", "no", "on", "at", "by", "to", "of", "as"}
         candidates: list[TableRowRecord] = []
+
         for r in rows:
             raw_label = str(r.values.get(key_col) or "").strip()
             row_label = raw_label.lower()
             if not row_label or row_label in stopwords:
                 continue
-            if row_label == "sex":
-                if re.search(r"\bsex[-\s]+adjusted\s+model\b|\bsex\s+alone\b|\bmodel\s+with\s+sex\b", clause_lower):
+
+            if raw_label in entity_aliases:
+                if any(al.lower() in clause_lower for al in entity_aliases[raw_label]):
                     candidates.append(r)
-            elif "clinical" in row_label and "risk" in row_label:
-                if "clinical" in clause_lower:
-                    candidates.append(r)
-            elif len(row_label) <= 4 and raw_label.isupper():
-                # Case-sensitive whole-word match for short acronyms/genes (e.g. TP53, IDH1, NF1, EGFR)
+                    continue
+
+            if len(row_label) <= 4 and raw_label.isupper():
                 if re.search(rf"\b{re.escape(raw_label)}\b", clause):
                     candidates.append(r)
-            elif len(row_label) >= 3:
+            elif len(row_label) >= 4:
                 if re.search(rf"\b{re.escape(row_label)}\b", clause_lower):
                     candidates.append(r)
 
-        # If multiple rows match or zero rows match, check if it's a 2-row comparative table (e.g., Mutant vs Wild type)
         if len(candidates) == 1:
             return candidates[0]
         if len(candidates) == 2 and len(rows) == 2:
-            # Return the first mentioned entity in the clause as primary target
-            pos0 = clause_lower.find(str(candidates[0].values.get(key_col) or "").lower())
-            pos1 = clause_lower.find(str(candidates[1].values.get(key_col) or "").lower())
+            pos0 = clause_lower.find(
+                str(candidates[0].values.get(key_col) or "").lower()
+            )
+            pos1 = clause_lower.find(
+                str(candidates[1].values.get(key_col) or "").lower()
+            )
             return candidates[0] if (0 <= pos0 <= pos1) else candidates[1]
         return None
 
@@ -2790,16 +3773,18 @@ class DeterministicVerificationBackend:
         matched_row: TableRowRecord,
         all_rows: list[TableRowRecord],
         ds_ref: SearchableDatasetReference,
+        roles: dict[str, Any],
         config: VerificationConfig,
     ) -> tuple[list[VerificationCheckRecord], list[str], list[str]] | None:
-        """Evaluates quantitative cell matches + qualitative directional/null assertions on an entity row."""
-        # Guard against subgroup stratifications not modeled by an overall summary table
         if re.search(r"\bstratified\s+by\b|\bage\s*<\s*\d+|\bsubgroup\b", clause_lower):
             return None
 
         vals = matched_row.values
+        key_col = roles.get("entity_column") or ds_ref.columns[0]
         numeric_cols: list[tuple[str, float]] = []
-        for col in ds_ref.columns[1:]:
+        for col in ds_ref.columns:
+            if col == key_col:
+                continue
             fv = _to_float(vals.get(col))
             if fv is not None:
                 numeric_cols.append((col, fv))
@@ -2808,32 +3793,31 @@ class DeterministicVerificationBackend:
             return None
 
         checks: list[VerificationCheckRecord] = []
-        used_cols = [ds_ref.columns[0]]
+        used_cols = [key_col]
         limitations: list[str] = []
 
-        # Extract numeric tokens mentioned in the clause (excluding journal header years/issues/CI label 95%)
-        clause_nums: list[tuple[str, float, bool]] = []
-        for m in _NUMBER_TOKEN_RE.finditer(clause):
-            raw_s = m.group(1)
-            is_pct = m.group(2) == "%"
-            fv = _to_float(raw_s)
-            if fv is None:
-                continue
-            if fv in (2008.0, 2213.0, 359.0, 21.0, 20.0) or (fv == 95.0 and is_pct):
-                continue
-            clause_nums.append((raw_s, fv, is_pct))
-
+        evidential_tokens = _extract_evidential_numeric_tokens(clause)
         table_has_pct_col = any(
-            "pct" in c.lower() or "percent" in c.lower() or "%" in c or "accuracy" in c.lower() or "rate" in c.lower()
+            "pct" in c.lower()
+            or "percent" in c.lower()
+            or "%" in c
+            or "accuracy" in c.lower()
+            or "rate" in c.lower()
             for c, _ in numeric_cols
         )
-
-        # If clause mixes percentage metrics into a non-percentage table (e.g. merged column wrap), bail conservatively
-        if any(is_pct for _, _, is_pct in clause_nums) and not table_has_pct_col:
+        if any(tok.endswith("%") for tok in evidential_tokens) and not table_has_pct_col:
             return None
 
-        for raw_s, stated_v, is_pct in clause_nums:
+        for tok in evidential_tokens:
+            if tok.endswith("-year"):
+                continue
+            is_pct = tok.endswith("%")
+            raw_s = tok[:-1] if is_pct else tok
+            stated_v = _to_float(raw_s)
+            if stated_v is None:
+                continue
             _, tol = _decimal_places_and_half_ulp(raw_s)
+
             is_p_token = bool(
                 re.search(rf"\b[Pp]\s*[<=>]\s*{re.escape(raw_s)}", clause)
             )
@@ -2850,28 +3834,27 @@ class DeterministicVerificationBackend:
                 non_p_cols = [
                     (c, v)
                     for c, v in numeric_cols
-                    if "p_val" not in c.lower() and "pval" not in c.lower() and c.lower() != "p"
+                    if "p_val" not in c.lower()
+                    and "pval" not in c.lower()
+                    and c.lower() != "p"
                 ]
                 if not non_p_cols:
                     return None
-                candidates: list[tuple[str, float, float]] = []
+                cands: list[tuple[str, float, float]] = []
                 for col_name, col_val in non_p_cols:
                     col_is_pct = (
                         "pct" in col_name.lower()
                         or "percent" in col_name.lower()
                         or "%" in col_name
                     )
-                    scaled_col_val = (
+                    scaled_val = (
                         col_val * 100.0
                         if (is_pct and not col_is_pct and 0.0 <= col_val <= 1.0)
                         else col_val
                     )
-                    candidates.append(
-                        (col_name, scaled_col_val, abs(scaled_col_val - stated_v))
-                    )
-                best_col, best_val, diff = min(candidates, key=lambda x: x[2])
+                    cands.append((col_name, scaled_val, abs(scaled_val - stated_v)))
+                best_col, best_val, diff = min(cands, key=lambda x: x[2])
 
-                # Also check comparator row in 2-row tables before declaring a mismatch!
                 if diff > tol and len(all_rows) == 2:
                     other_row = next(
                         (r for r in all_rows if r.row_number != matched_row.row_number),
@@ -2883,60 +3866,69 @@ class DeterministicVerificationBackend:
                             best_val = other_val
                             diff = abs(other_val - stated_v)
 
+            if best_col not in used_cols:
+                used_cols.append(best_col)
+
             if diff <= tol:
-                if best_col not in used_cols:
-                    used_cols.append(best_col)
                 checks.append(
                     VerificationCheckRecord(
                         check_id=f"{unit.unit_id}::CHK-{len(checks)+1:02d}",
                         modality="quantitative",
                         check_type="exact_value_match",
                         procedure_executed=True,
-                        claimed_expression=f"{raw_s}{'%' if is_pct else ''}",
+                        claimed_expression=tok,
                         observed_or_computed_value=best_val,
                         formula_or_rule=f"abs({best_col} ({best_val}) - {stated_v}) <= {round(tol, 6)}",
                         passed=True,
-                        explanation=f"Matched claimed value {raw_s}{'%' if is_pct else ''} to column '{best_col}'={best_val}.",
+                        covered_tokens=[tok],
+                        explanation=f"Matched claimed value {tok} to column '{best_col}'={best_val}.",
                     )
                 )
             else:
-                if best_col not in used_cols:
-                    used_cols.append(best_col)
                 checks.append(
                     VerificationCheckRecord(
                         check_id=f"{unit.unit_id}::CHK-{len(checks)+1:02d}",
                         modality="quantitative",
                         check_type="exact_value_match",
                         procedure_executed=True,
-                        claimed_expression=f"{raw_s}{'%' if is_pct else ''}",
+                        claimed_expression=tok,
                         observed_or_computed_value=best_val,
                         formula_or_rule=f"abs({best_col} ({best_val}) - {stated_v}) <= {round(tol, 6)}",
                         passed=False,
                         discrepancy_category=DISCREPANCY_SOURCE_DATA,
                         explanation=(
-                            f"Claimed value {raw_s}{'%' if is_pct else ''} conflicts with "
-                            f"column '{best_col}'={best_val} (diff={diff:.4g} > tol={tol:.4g})."
+                            f"Claimed value {tok} conflicts with column '{best_col}'={best_val} "
+                            f"(diff={diff:.4g} > tol={tol:.4g})."
                         ),
                     )
                 )
 
-        # Qualitative Directional & Null Checks (Refinement 2)
-        without_col = next(
-            (c for c, _ in numeric_cols if "without" in c.lower() or "baseline" in c.lower()),
-            None,
-        )
-        with_col = next(
+        # Qualitative Directional & Null Checks
+        without_col = roles.get("baseline_metric_column") or next(
             (
                 c
                 for c, _ in numeric_cols
-                if ("with_" in c.lower() or "with " in c.lower() or "treatment" in c.lower() or "combined" in c.lower())
+                if "without" in c.lower() or "baseline" in c.lower()
+            ),
+            None,
+        )
+        with_col = roles.get("comparison_metric_column") or next(
+            (
+                c
+                for c, _ in numeric_cols
+                if (
+                    "with_" in c.lower()
+                    or "with " in c.lower()
+                    or "treatment" in c.lower()
+                    or "combined" in c.lower()
+                )
                 and "without" not in c.lower()
                 and "lower" not in c.lower()
                 and "upper" not in c.lower()
             ),
             None,
         )
-        p_col = next(
+        p_col = roles.get("p_value_column") or next(
             (c for c, _ in numeric_cols if "p_val" in c.lower() or "pval" in c.lower()),
             None,
         )
@@ -2947,45 +3939,48 @@ class DeterministicVerificationBackend:
             p_val = _to_float(vals.get(p_col)) if p_col else None
             if v_base is not None and v_new is not None:
                 if _DIRECTION_NULL_RE.search(clause):
-                    null_ok = (p_val >= config.default_alpha) if p_val is not None else (abs(v_new - v_base) <= 0.01)
-                    for c_used in (without_col, with_col, p_col):
-                        if c_used and c_used not in used_cols:
-                            used_cols.append(c_used)
-                    checks.append(
-                        VerificationCheckRecord(
-                            check_id=f"{unit.unit_id}::CHK-{len(checks)+1:02d}",
-                            modality="qualitative",
-                            check_type="null_effect_consistency",
-                            procedure_executed=True,
-                            claimed_expression="did not significantly improve / no significant difference",
-                            observed_or_computed_value={
-                                without_col: v_base,
-                                with_col: v_new,
-                                "p_value": p_val,
-                            },
-                            formula_or_rule=f"p_value >= {config.default_alpha}" if p_val is not None else "abs(delta) <= 0.01",
-                            passed=null_ok,
-                            discrepancy_category=(
-                                DISCREPANCY_NONE
-                                if null_ok
-                                else DISCREPANCY_SOURCE_DATA
-                            ),
-                            statistical_context={"alpha_threshold": config.default_alpha},
-                            explanation=(
-                                f"Qualitative null check: {without_col}={v_base} vs {with_col}={v_new} "
-                                f"(p={p_val}) is {'consistent' if null_ok else 'inconsistent'} with non-significant change at alpha={config.default_alpha}."
-                            ),
+                    if p_val is not None:
+                        null_ok = p_val >= config.default_alpha
+                        for c_u in (without_col, with_col, p_col):
+                            if c_u and c_u not in used_cols:
+                                used_cols.append(c_u)
+                        checks.append(
+                            VerificationCheckRecord(
+                                check_id=f"{unit.unit_id}::CHK-{len(checks)+1:02d}",
+                                modality="qualitative",
+                                check_type="null_effect_consistency",
+                                procedure_executed=True,
+                                claimed_expression="did not significantly improve / no significant difference",
+                                observed_or_computed_value={
+                                    without_col: v_base,
+                                    with_col: v_new,
+                                    "p_value": p_val,
+                                },
+                                formula_or_rule=f"p_value >= {config.default_alpha}",
+                                passed=null_ok,
+                                discrepancy_category=(
+                                    DISCREPANCY_NONE
+                                    if null_ok
+                                    else DISCREPANCY_SOURCE_DATA
+                                ),
+                                statistical_context={
+                                    "alpha_threshold": config.default_alpha
+                                },
+                                explanation=(
+                                    f"Qualitative null check: {without_col}={v_base} vs {with_col}={v_new} "
+                                    f"(p={p_val} vs alpha={config.default_alpha})."
+                                ),
+                            )
                         )
-                    )
                 elif _DIRECTION_INCREASE_RE.search(clause):
                     inc_ok = v_new > v_base and (
                         p_val < config.default_alpha
                         if ("significantly" in clause_lower and p_val is not None)
                         else True
                     )
-                    for c_used in (without_col, with_col, p_col):
-                        if c_used and c_used not in used_cols:
-                            used_cols.append(c_used)
+                    for c_u in (without_col, with_col, p_col):
+                        if c_u and c_u not in used_cols:
+                            used_cols.append(c_u)
                     checks.append(
                         VerificationCheckRecord(
                             check_id=f"{unit.unit_id}::CHK-{len(checks)+1:02d}",
@@ -3005,18 +4000,17 @@ class DeterministicVerificationBackend:
                                 if inc_ok
                                 else DISCREPANCY_SOURCE_DATA
                             ),
-                            statistical_context={"alpha_threshold": config.default_alpha},
-                            explanation=(
-                                f"Qualitative directional check: {with_col}={v_new} vs {without_col}={v_base} "
-                                f"(p={p_val})."
-                            ),
+                            statistical_context={
+                                "alpha_threshold": config.default_alpha
+                            },
+                            explanation=f"Qualitative directional check: {with_col}={v_new} vs {without_col}={v_base} (p={p_val}).",
                         )
                     )
                 elif _DIRECTION_DECREASE_RE.search(clause):
                     dec_ok = v_new < v_base
-                    for c_used in (without_col, with_col):
-                        if c_used not in used_cols:
-                            used_cols.append(c_used)
+                    for c_u in (without_col, with_col):
+                        if c_u not in used_cols:
+                            used_cols.append(c_u)
                     checks.append(
                         VerificationCheckRecord(
                             check_id=f"{unit.unit_id}::CHK-{len(checks)+1:02d}",
@@ -3035,22 +4029,24 @@ class DeterministicVerificationBackend:
                                 if dec_ok
                                 else DISCREPANCY_SOURCE_DATA
                             ),
-                            explanation=(
-                                f"Qualitative directional check: {with_col}={v_new} vs {without_col}={v_base}."
-                            ),
+                            explanation=f"Qualitative directional check: {with_col}={v_new} vs {without_col}={v_base}.",
                         )
                     )
 
-        # Two-row group comparison (e.g., Mutant vs Wild type survival: "Mutant patients had longer overall survival than Wild type")
         if (
             not without_col
             and len(all_rows) == 2
-            and (_DIRECTION_INCREASE_RE.search(clause) or _DIRECTION_DECREASE_RE.search(clause))
+            and (
+                _DIRECTION_INCREASE_RE.search(clause)
+                or _DIRECTION_DECREASE_RE.search(clause)
+            )
         ):
-            other_row = next((r for r in all_rows if r.row_number != matched_row.row_number), None)
+            other_row = next(
+                (r for r in all_rows if r.row_number != matched_row.row_number),
+                None,
+            )
+            metric_col = roles.get("outcome_column") or numeric_cols[-1][0]
             if other_row is not None:
-                # Pick primary outcome metric column (last numeric column, e.g. median_overall_survival_years)
-                metric_col = numeric_cols[-1][0]
                 v_this = _to_float(matched_row.values.get(metric_col))
                 v_other = _to_float(other_row.values.get(metric_col))
                 if v_this is not None and v_other is not None:
@@ -3064,10 +4060,12 @@ class DeterministicVerificationBackend:
                             modality="qualitative",
                             check_type="two_group_directional_comparison",
                             procedure_executed=True,
-                            claimed_expression="higher/longer" if wants_higher else "lower/shorter",
+                            claimed_expression="higher/longer"
+                            if wants_higher
+                            else "lower/shorter",
                             observed_or_computed_value={
-                                str(matched_row.values.get(ds_ref.columns[0])): v_this,
-                                str(other_row.values.get(ds_ref.columns[0])): v_other,
+                                str(matched_row.values.get(key_col)): v_this,
+                                str(other_row.values.get(key_col)): v_other,
                             },
                             formula_or_rule=f"{metric_col}[target] {'>' if wants_higher else '<'} {metric_col}[comparator]",
                             passed=dir_ok,
@@ -3076,9 +4074,7 @@ class DeterministicVerificationBackend:
                                 if dir_ok
                                 else DISCREPANCY_SOURCE_DATA
                             ),
-                            explanation=(
-                                f"Compared '{metric_col}' across groups: {v_this} vs {v_other}."
-                            ),
+                            explanation=f"Compared '{metric_col}' across groups: {v_this} vs {v_other}.",
                         )
                     )
 
@@ -3090,11 +4086,8 @@ class DeterministicVerificationBackend:
         clause: str,
         workspace: PaperEvidenceWorkspace,
     ) -> EvidenceProvenance | None:
-        """Detects narrative repetition in other prose sections (never counted as proof)."""
         clause_words = {
-            w
-            for w in re.findall(r"[a-z0-9.]+", clause.lower())
-            if len(w) >= 4
+            w for w in re.findall(r"[a-z0-9.]+", clause.lower()) if len(w) >= 4
         }
         if len(clause_words) < 4:
             return None
@@ -3132,9 +4125,9 @@ class DeterministicVerificationBackend:
         return None
 
     # ------------------------------------------------------------------
-    # Conservative Roll-Up Preserving All Atomic Subclaim Verdicts
+    # Conservative Roll-Up Preserving All Verified Subclaims
     # ------------------------------------------------------------------
-    def _wrap_single_or_multi_atomic(
+    def _rollup_parent_result(
         self,
         claim: ScientificClaim,
         atomic_results: list[AtomicVerificationResult],
@@ -3144,6 +4137,7 @@ class DeterministicVerificationBackend:
 
         all_evidence: list[EvidenceProvenance] = []
         all_checks: list[VerificationCheckRecord] = []
+        all_assumptions: list[str] = []
         all_limits: list[str] = []
         discrepancies: list[str] = []
 
@@ -3157,14 +4151,17 @@ class DeterministicVerificationBackend:
                     and chk.discrepancy_category not in discrepancies
                 ):
                     discrepancies.append(chk.discrepancy_category)
+            for asm in a_res.assumptions:
+                if asm not in all_assumptions:
+                    all_assumptions.append(asm)
             for lim in a_res.limitations:
                 if lim not in all_limits:
                     all_limits.append(lim)
 
-        # Conservative Parent Verdict Roll-Up:
-        # 1. Any Contradicted -> Contradicted
-        # 2. All Verified -> Verified
-        # 3. Otherwise -> Cannot be assessed (preserving verified_subclaim_ids!)
+        combined_limits = list(all_assumptions) + [
+            x for x in all_limits if x not in all_assumptions
+        ]
+
         verdicts = [u.verdict for u in atomic_results]
         if VERDICT_CONTRADICTED in verdicts:
             parent_verdict = VERDICT_CONTRADICTED
@@ -3186,7 +4183,28 @@ class DeterministicVerificationBackend:
                     GAP_MISSING_UNDERLYING_DATA,
                 )
 
-        # Roll up evidence strength
+        # Parent independence: a parent Verified claim is independent_source ONLY if
+        # EVERY atomic unit was verified via independent_source!
+        if parent_verdict == VERDICT_VERIFIED:
+            if all(
+                u.independence == INDEPENDENCE_INDEPENDENT_SOURCE
+                for u in atomic_results
+            ):
+                parent_independence = INDEPENDENCE_INDEPENDENT_SOURCE
+            else:
+                parent_independence = INDEPENDENCE_INTERNAL_CONSISTENCY
+            parent_scope = derive_allowed_verification_scope(
+                VERDICT_VERIFIED,
+                all_evidence,
+                independence=parent_independence,
+            )
+        elif parent_verdict == VERDICT_CONTRADICTED:
+            parent_independence = INDEPENDENCE_INDEPENDENT_SOURCE
+            parent_scope = SCOPE_UNVERIFIED
+        else:
+            parent_independence = INDEPENDENCE_NONE
+            parent_scope = SCOPE_UNVERIFIED
+
         strengths = {u.evidence_strength for u in atomic_results}
         if EVIDENCE_DIRECT in strengths and parent_verdict in (
             VERDICT_VERIFIED,
@@ -3198,13 +4216,6 @@ class DeterministicVerificationBackend:
         else:
             parent_strength = EVIDENCE_NONE
 
-        parent_scope = (
-            derive_allowed_verification_scope(VERDICT_VERIFIED, all_evidence)
-            if parent_verdict == VERDICT_VERIFIED
-            else SCOPE_UNVERIFIED
-        )
-
-        # Roll up execution status and confidence
         exec_statuses = {u.confidence.execution_status for u in atomic_results}
         if EXEC_EXECUTED_ON_DATA in exec_statuses and parent_verdict in (
             VERDICT_VERIFIED,
@@ -3216,6 +4227,8 @@ class DeterministicVerificationBackend:
             VERDICT_CONTRADICTED,
         ):
             parent_exec = EXEC_TABLE_CROSS_CHECKED
+        elif EXEC_INTERNAL_ARITHMETIC in exec_statuses and parent_verdict == VERDICT_VERIFIED:
+            parent_exec = EXEC_INTERNAL_ARITHMETIC
         elif all_checks:
             parent_exec = EXEC_PARTIALLY_EXECUTED
         else:
@@ -3225,21 +4238,30 @@ class DeterministicVerificationBackend:
             parent_conf = atomic_results[0].confidence
             summary_text = atomic_results[0].reasoning
         else:
-            verified_ids = [
+            ind_ver = [
                 u.unit.unit_id
                 for u in atomic_results
                 if u.verdict == VERDICT_VERIFIED
+                and u.independence == INDEPENDENCE_INDEPENDENT_SOURCE
+            ]
+            int_ver = [
+                u.unit.unit_id
+                for u in atomic_results
+                if u.verdict == VERDICT_VERIFIED
+                and u.independence == INDEPENDENCE_INTERNAL_CONSISTENCY
             ]
             unit_summaries = [
-                f"[{u.unit.unit_id.split('::')[-1]} -> {u.verdict}] {u.reasoning}"
+                f"[{u.unit.unit_id.split('::')[-1]} -> {u.verdict} ({u.independence})] {u.reasoning}"
                 for u in atomic_results
             ]
             summary_text = (
-                f"Decomposed into {len(atomic_results)} atomic subclaims "
-                f"({len(verified_ids)} Verified): " + " | ".join(unit_summaries)
+                f"Decomposed into {len(atomic_results)} atomic units "
+                f"({len(ind_ver)} independent Verified, {len(int_ver)} internal-consistency Verified): "
+                + " | ".join(unit_summaries)
             )
             parent_conf = _build_confidence(
                 verdict=parent_verdict,
+                independence=parent_independence,
                 evidence_list=all_evidence,
                 evidence_strength=parent_strength,
                 execution_status=parent_exec,
@@ -3259,14 +4281,16 @@ class DeterministicVerificationBackend:
             atomic_results=atomic_results,
             verdict=parent_verdict,
             verification_scope=parent_scope,
+            independence=parent_independence,
             evidence_strength=parent_strength,
             assessment_gap_reason=parent_gap,
             confidence=parent_conf,
             matched_evidence=all_evidence,
             checks=all_checks,
             discrepancy_categories=discrepancies,
+            assumptions=all_assumptions,
             reasoning_summary=summary_text,
-            limitations_and_assumptions=all_limits,
+            limitations_and_assumptions=combined_limits,
             unavailable_data=unavailable_data,
             uncertainty_flags=list(claim.uncertainty_reasons),
             verifier_backend=self.backend_name,
@@ -3320,14 +4344,15 @@ def save_verification_report(
     report: CollectionVerificationReport,
     output_path: Path | str,
 ) -> Path:
-    """Serializes a ``CollectionVerificationReport`` to strict UTF-8 JSON."""
+    """Serializes a ``CollectionVerificationReport`` to deterministic UTF-8 JSON (no timestamp)."""
     target = Path(output_path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    with target.open("w", encoding="utf-8") as handle:
+    with target.open("w", encoding="utf-8", newline="\n") as handle:
         json.dump(
             report.to_dict(),
             handle,
             indent=2,
+            sort_keys=True,
             ensure_ascii=False,
             allow_nan=False,
         )

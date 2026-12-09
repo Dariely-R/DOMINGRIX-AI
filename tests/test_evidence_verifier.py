@@ -1,4 +1,4 @@
-"""Automated unit and end-to-end regression tests for ``src.evidence_verifier`` (Phase 5)."""
+"""Stage 1 reliability-hardened unit and end-to-end tests for ``src.evidence_verifier``."""
 
 from __future__ import annotations
 
@@ -13,13 +13,13 @@ from src.claim_extractor import (
     ClaimProvenance,
     PaperClaimsResult,
     ScientificClaim,
-    extract_claims_for_paper,
+    SearchableDatasetReference,
+    SupportingReference,
     extract_claims_from_file,
 )
 from src.document_inventory import (
     DEFAULT_PAPERS_REL_DIR,
     DEFAULT_PROJECT_ROOT,
-    build_document_inventory,
 )
 from src.evidence_verifier import (
     AtomicClaimUnit,
@@ -28,23 +28,35 @@ from src.evidence_verifier import (
     CONFIDENCE_LOW,
     CONFIDENCE_MODERATE,
     ConfidenceAssessment,
+    DEFAULT_PROFILES_REL_PATH,
+    DISCREPANCY_INCONSISTENT_UNEXPLAINED,
     DISCREPANCY_PUBLISHED_REPORTING,
     DISCREPANCY_SOURCE_DATA,
+    DatasetProfileRegistry,
     EVIDENCE_DIRECT,
     EVIDENCE_INDIRECT,
     EVIDENCE_NONE,
     EXEC_EXECUTED_ON_DATA,
+    EXEC_INTERNAL_ARITHMETIC,
     EXEC_TABLE_CROSS_CHECKED,
     EvidenceProvenance,
+    GAP_AFFECTED_BY_CORRECTION,
     GAP_AMBIGUOUS_OR_OCR_CORRUPTED,
+    GAP_COLUMN_AMBIGUITY,
+    GAP_EXTERNAL_LITERATURE,
+    GAP_INCONSISTENT_UNEXPLAINED,
     GAP_PARTIAL_COMPOUND_VERIFICATION,
     GAP_PROSE_REPETITION_ONLY,
     GAP_RELATED_TABLE_LACKS_VARIABLES,
+    INDEPENDENCE_INDEPENDENT_SOURCE,
+    INDEPENDENCE_INTERNAL_CONSISTENCY,
+    NON_FALSIFICATION_NOTICE,
     ORIGIN_AUTHOR_PROCESSED_DATA,
     ORIGIN_ORIGINAL_UNDERLYING_DATA,
     ORIGIN_PUBLISHED_TABLE_OR_FIGURE,
     SCOPE_AUTHOR_PROCESSED_DATA,
     SCOPE_INDEPENDENT_RAW_DATA,
+    SCOPE_INTERNAL_ARITHMETIC,
     SCOPE_PUBLISHED_REPORT_CONSISTENCY,
     SCOPE_UNVERIFIED,
     SOURCE_TYPE_MANUSCRIPT_NARRATIVE,
@@ -71,347 +83,416 @@ def _snapshot_directory(target_dir: Path) -> dict[str, tuple[int, int, str]]:
     return snapshot
 
 
-class TestEvidenceVerifierInvariantsAndRefinements(unittest.TestCase):
-    """Tests confidence representation, origin/scope guards, decomposition, and conservative rules."""
+class TestStage1ConservativeMatchingAndInvariants(unittest.TestCase):
+    """Synthetic unseen-domain tests for every P0/P1 false-positive safeguard."""
 
-    def test_explainable_confidence_has_no_numeric_score_and_enforces_origin_caps(
-        self,
-    ) -> None:
-        conf = ConfidenceAssessment(
-            level=CONFIDENCE_MODERATE,
-            highest_evidence_origin=ORIGIN_PUBLISHED_TABLE_OR_FIGURE,
-            evidence_strength=EVIDENCE_DIRECT,
-            execution_status=EXEC_TABLE_CROSS_CHECKED,
-            rationale_factors=["Checked against published table extract."],
-            limiting_factors=["Raw primary data unavailable."],
-        )
-        as_dict = conf.to_dict()
-        self.assertNotIn("score", as_dict)
-        self.assertNotIn("confidence_score", as_dict)
-        self.assertEqual(as_dict["level"], CONFIDENCE_MODERATE)
-
-        # Published table extract can NEVER receive 'high' confidence on a Verified result
-        pub_ev = EvidenceProvenance(
-            paper_id="p1",
-            source_file="table_1_extract.csv",
-            source_sha256="abc",
-            document_role="data",
-            source_type=SOURCE_TYPE_STRUCTURED_EVIDENCE,
-            evidence_origin=ORIGIN_PUBLISHED_TABLE_OR_FIGURE,
-            origin_classification_basis="test",
-        )
+    def test_explainable_confidence_and_internal_consistency_separation(self) -> None:
         unit = AtomicClaimUnit(
             unit_id="p1::CLM-1::U01",
             parent_claim_id="p1::CLM-1",
-            verbatim_clause="Sample metric was 0.85.",
-            parent_relative_char_span=(0, 23),
+            verbatim_clause="ratio=10/20; pct=50",
+            parent_relative_char_span=(0, 19),
             assertion_modality="quantitative",
         )
-        invalid_high_conf = ConfidenceAssessment(
-            level=CONFIDENCE_HIGH,
-            highest_evidence_origin=ORIGIN_PUBLISHED_TABLE_OR_FIGURE,
-            evidence_strength=EVIDENCE_DIRECT,
-            execution_status=EXEC_TABLE_CROSS_CHECKED,
-        )
-        with self.assertRaises(ValueError):
-            AtomicVerificationResult(
-                unit=unit,
-                verdict=VERDICT_VERIFIED,
-                verification_scope=SCOPE_PUBLISHED_REPORT_CONSISTENCY,
-                evidence_strength=EVIDENCE_DIRECT,
-                confidence=invalid_high_conf,
-                matched_evidence=[pub_ev],
-                reasoning="Should fail confidence cap.",
-            )
-
-    def test_evidence_origin_tiers_prevent_overstated_verification_scope(self) -> None:
-        unit = AtomicClaimUnit(
-            unit_id="p1::CLM-1::U01",
-            parent_claim_id="p1::CLM-1",
-            verbatim_clause="Accuracy reached 94.0%.",
-            parent_relative_char_span=(0, 23),
-            assertion_modality="quantitative",
-        )
-        pub_ev = EvidenceProvenance(
+        ev = EvidenceProvenance(
             paper_id="p1",
-            source_file="table_extract.csv",
-            source_sha256="111",
-            document_role="data",
-            source_type=SOURCE_TYPE_STRUCTURED_EVIDENCE,
-            evidence_origin=ORIGIN_PUBLISHED_TABLE_OR_FIGURE,
-            origin_classification_basis="manifest",
-        )
-        proc_ev = EvidenceProvenance(
-            paper_id="p1",
-            source_file="processed_workbook.xlsx",
-            source_sha256="222",
+            source_file="table.csv",
+            source_sha256="a" * 64,
             document_role="data",
             source_type=SOURCE_TYPE_STRUCTURED_EVIDENCE,
             evidence_origin=ORIGIN_AUTHOR_PROCESSED_DATA,
-            origin_classification_basis="manifest",
-        )
-        narrative_ev = EvidenceProvenance(
-            paper_id="p1",
-            source_file="paper.pdf",
-            source_sha256="333",
-            document_role="main_document",
-            source_type=SOURCE_TYPE_MANUSCRIPT_NARRATIVE,
-            evidence_origin=None,
-            origin_classification_basis="prose",
+            origin_classification_basis="test",
         )
 
-        # 1. Manuscript narrative cannot carry a structured evidence_origin
-        with self.assertRaises(ValueError):
-            EvidenceProvenance(
-                paper_id="p1",
-                source_file="paper.pdf",
-                source_sha256="333",
-                document_role="main_document",
-                source_type=SOURCE_TYPE_MANUSCRIPT_NARRATIVE,
-                evidence_origin=ORIGIN_ORIGINAL_UNDERLYING_DATA,
-                origin_classification_basis="invalid",
-            )
-
-        # 2. Published table extract cannot claim author_processed or independent_raw_data scope
+        # Internal consistency can NEVER be labeled as independent scientific verification
         mod_conf = ConfidenceAssessment(
             level=CONFIDENCE_MODERATE,
-            highest_evidence_origin=ORIGIN_PUBLISHED_TABLE_OR_FIGURE,
+            highest_evidence_origin=ORIGIN_AUTHOR_PROCESSED_DATA,
             evidence_strength=EVIDENCE_DIRECT,
-            execution_status=EXEC_TABLE_CROSS_CHECKED,
+            execution_status=EXEC_INTERNAL_ARITHMETIC,
         )
-        for overstated_scope in (SCOPE_AUTHOR_PROCESSED_DATA, SCOPE_INDEPENDENT_RAW_DATA):
+        self.assertNotIn("score", mod_conf.to_dict())
+
+        for forbidden_scope in (
+            SCOPE_PUBLISHED_REPORT_CONSISTENCY,
+            SCOPE_AUTHOR_PROCESSED_DATA,
+            SCOPE_INDEPENDENT_RAW_DATA,
+        ):
             with self.assertRaises(ValueError):
                 AtomicVerificationResult(
                     unit=unit,
                     verdict=VERDICT_VERIFIED,
-                    verification_scope=overstated_scope,
+                    verification_scope=forbidden_scope,
+                    independence=INDEPENDENCE_INTERNAL_CONSISTENCY,
                     evidence_strength=EVIDENCE_DIRECT,
                     confidence=mod_conf,
-                    matched_evidence=[pub_ev],
-                    reasoning="Overstated scope must fail.",
+                    matched_evidence=[ev],
+                    reasoning="Internal consistency must not claim external scope.",
                 )
 
-        # 3. Author-processed data cannot claim independent_raw_data_verification scope
-        proc_conf = ConfidenceAssessment(
+        # Internal consistency can NEVER claim 'high' confidence
+        high_conf = ConfidenceAssessment(
             level=CONFIDENCE_HIGH,
             highest_evidence_origin=ORIGIN_AUTHOR_PROCESSED_DATA,
             evidence_strength=EVIDENCE_DIRECT,
-            execution_status=EXEC_EXECUTED_ON_DATA,
+            execution_status=EXEC_INTERNAL_ARITHMETIC,
         )
         with self.assertRaises(ValueError):
             AtomicVerificationResult(
                 unit=unit,
                 verdict=VERDICT_VERIFIED,
-                verification_scope=SCOPE_INDEPENDENT_RAW_DATA,
+                verification_scope=SCOPE_INTERNAL_ARITHMETIC,
+                independence=INDEPENDENCE_INTERNAL_CONSISTENCY,
                 evidence_strength=EVIDENCE_DIRECT,
-                confidence=proc_conf,
-                matched_evidence=[proc_ev],
-                reasoning="Overstated raw scope on processed data must fail.",
+                confidence=high_conf,
+                matched_evidence=[ev],
+                reasoning="Internal consistency must not claim high confidence.",
             )
 
-        # 4. Manuscript narrative alone can never produce Verified
-        low_conf = ConfidenceAssessment(
-            level=CONFIDENCE_LOW,
-            highest_evidence_origin=None,
-            evidence_strength=EVIDENCE_NONE,
-            execution_status=EXEC_TABLE_CROSS_CHECKED,
+    def test_starter_profiles_strictly_gated_by_both_paper_id_and_sha256(self) -> None:
+        reg = DatasetProfileRegistry.from_json_path(
+            DEFAULT_PROJECT_ROOT / DEFAULT_PROFILES_REL_PATH
         )
-        with self.assertRaises(ValueError):
-            AtomicVerificationResult(
-                unit=unit,
-                verdict=VERDICT_VERIFIED,
-                verification_scope=SCOPE_PUBLISHED_REPORT_CONSISTENCY,
-                evidence_strength=EVIDENCE_DIRECT,
-                confidence=low_conf,
-                matched_evidence=[narrative_ev],
-                reasoning="Narrative prose cannot verify.",
-            )
+        real_sha = "18b538d9cb9ba9b63b890888cbefe3ecf2eeb95569bbb28ba28436b068bdbc31"
 
-    def test_raw_underlying_data_origin_and_atomic_subclaim_preservation(self) -> None:
+        exact_ds = SearchableDatasetReference(
+            reference_id="ds1",
+            paper_id="01_Meigs_2008_Type_2_Diabetes",
+            source_file="Data/table_3.csv",
+            source_sha256=real_sha,
+            detected_format="CSV",
+            worksheet_or_object=None,
+            inferred_artifact_id="Table 3",
+            header_row_number=1,
+            row_range=(2, 4),
+            extracted_row_count=3,
+            total_row_count=3,
+            is_large_dataset=False,
+            columns=["model", "c_statistic_without_score"],
+        )
+        self.assertIsNotNone(reg.lookup(exact_ds))
+
+        # Unknown paper_id with identical SHA-256 -> ZERO influence (None)
+        unknown_paper_ds = SearchableDatasetReference(
+            **{**exact_ds.__dict__, "paper_id": "99_Unknown_Robotics_Paper"}
+        )
+        self.assertIsNone(reg.lookup(unknown_paper_ds))
+
+        # Known paper_id with 1-hex-char altered SHA-256 -> ZERO influence (None)
+        altered_sha_ds = SearchableDatasetReference(
+            **{**exact_ds.__dict__, "source_sha256": "f" + real_sha[1:]}
+        )
+        self.assertIsNone(reg.lookup(altered_sha_ds))
+
+    def test_undeclared_origin_never_auto_assigns_raw_data_scope(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp_dir = Path(tmp_str)
-            # Raw observation-level trial dataset (original_underlying_data)
+            # Even though named raw_trials.csv with trial_id column, without manifest
+            # it must NOT auto-assign original_underlying_data!
             raw_csv = tmp_dir / "raw_trials.csv"
-            lines = ["trial_id,controller,grasp_succeeded"]
-            for idx in range(1, 21):
-                lines.append(f"T_{idx:03d},TactilePolicy,{'Yes' if idx <= 18 else 'No'}")
+            lines = ["trial_id,grasp_outcome"] + [
+                f"T{i:02d},{'Yes' if i <= 9 else 'No'}" for i in range(1, 13)
+            ]
             raw_csv.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-            prose_txt = tmp_dir / "study.txt"
-            prose_txt.write_text(
+            txt = tmp_dir / "paper.txt"
+            txt.write_text(
                 "Results\n"
-                "We found that grasp recovery succeeded in 18 (90%) of these 20 trials, "
-                "and we observed that energy consumption decreased by 34% in hardware endurance tests.\n"
-                "We found that grasp recovery succeeded in 15 (75%) of these 20 trials, "
-                "and latency remained stable.\n",
+                "We found that grasp outcome succeeded in 9 (75%) of these 12 trials (Table 1).\n",
                 encoding="utf-8",
             )
-
             claim_cfg = ClaimExtractionConfig(
                 project_root=tmp_dir,
                 include_documentation_files=True,
                 include_tabular_summary_claims=False,
             )
-            doc_data = extract_claims_from_file(
-                raw_csv, paper_id="robotics_raw", config=claim_cfg
-            )
-            doc_prose = extract_claims_from_file(
-                prose_txt, paper_id="robotics_raw", config=claim_cfg
-            )
-            paper_claims = PaperClaimsResult(
-                paper_id="robotics_raw",
-                documents=[doc_data, doc_prose],
-            )
+            d_csv = extract_claims_from_file(raw_csv, paper_id="unseen_p", config=claim_cfg)
+            d_csv.dataset_references[0].inferred_artifact_id = "Table 1"
+            d_txt = extract_claims_from_file(txt, paper_id="unseen_p", config=claim_cfg)
 
-            report = verify_paper(
-                paper_claims,
+            rep_undeclared = verify_paper(
+                PaperClaimsResult(paper_id="unseen_p", documents=[d_csv, d_txt]),
                 config=VerificationConfig(project_root=tmp_dir),
             )
             self.assertEqual(
-                report.dataset_origins["raw_trials.csv"],
+                rep_undeclared.dataset_origins["raw_trials.csv"],
+                ORIGIN_AUTHOR_PROCESSED_DATA,
+            )
+            self.assertEqual(rep_undeclared.results[0].verdict, VERDICT_VERIFIED)
+            self.assertEqual(
+                rep_undeclared.results[0].verification_scope,
+                SCOPE_AUTHOR_PROCESSED_DATA,
+            )
+
+            # Now provide an explicit sources.csv manifest declaring raw study data -> unlocks raw scope!
+            manifest = tmp_dir / "sources.csv"
+            manifest.write_text(
+                "file,material_type\nraw_trials.csv,Original underlying data\n",
+                encoding="utf-8",
+            )
+            rep_declared = verify_paper(
+                PaperClaimsResult(paper_id="unseen_p", documents=[d_csv, d_txt]),
+                config=VerificationConfig(
+                    project_root=tmp_dir, manifest_csv_path=manifest
+                ),
+            )
+            self.assertEqual(
+                rep_declared.dataset_origins["raw_trials.csv"],
                 ORIGIN_ORIGINAL_UNDERLYING_DATA,
             )
-            self.assertEqual(len(report.results), 2)
-
-            # Claim 1: Unit 1 Verified against raw_trials.csv (18/20 = 90%, original_underlying_data -> independent_raw_data_verification),
-            # Unit 2 Cannot be assessed (energy consumption not in raw_trials.csv) -> parent Cannot be assessed,
-            # while verified_subclaim_ids preserves Unit 1!
-            res1 = report.results[0]
-            self.assertTrue(res1.is_decomposed)
-            self.assertEqual(res1.verdict, VERDICT_CANNOT_BE_ASSESSED)
             self.assertEqual(
-                res1.assessment_gap_reason, GAP_PARTIAL_COMPOUND_VERIFICATION
-            )
-            self.assertEqual(len(res1.verified_subclaim_ids), 1)
-            self.assertEqual(res1.atomic_results[0].verdict, VERDICT_VERIFIED)
-            self.assertEqual(
-                res1.atomic_results[0].verification_scope,
+                rep_declared.results[0].verification_scope,
                 SCOPE_INDEPENDENT_RAW_DATA,
             )
-            self.assertEqual(
-                res1.atomic_results[0].confidence.level, CONFIDENCE_HIGH
-            )
-            self.assertEqual(
-                res1.atomic_results[1].verdict, VERDICT_CANNOT_BE_ASSESSED
-            )
 
-            # Claim 2: Unit 1 claims 15 (75%) of 20 trials, actively contradicted by 18/20 (90%) -> Contradicted!
-            res2 = report.results[1]
-            self.assertEqual(res2.verdict, VERDICT_CONTRADICTED)
-            self.assertIn(DISCREPANCY_SOURCE_DATA, res2.discrepancy_categories)
-            self.assertEqual(len(res2.contradicted_subclaim_ids), 1)
-
-    def test_prose_repetition_related_table_and_ocr_conservative_guards(self) -> None:
+    def test_lone_unrelated_dataset_and_small_n_and_numeric_one_and_column_ambiguity(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp_dir = Path(tmp_str)
-            # Table has cohort counts only, NOT biomarker fold-change
-            partial_csv = tmp_dir / "table_1_cohort.csv"
-            partial_csv.write_text(
-                "group,sample_count\nControl,50\nTreated,50\n",
-                encoding="utf-8",
-            )
-            paper_txt = tmp_dir / "manuscript.txt"
-            paper_txt.write_text(
-                "Abstract\n"
-                "Serum cytokine concentration increased by 42.5% after treatment.\n\n"
-                "Results\n"
-                "Serum cytokine concentration increased by 42.5% after treatment.\n"
-                "As shown in Table 1, we found that serum cytokine levels increased 3.4-fold (P = 0.002).\n",
-                encoding="utf-8",
-            )
-
             claim_cfg = ClaimExtractionConfig(
                 project_root=tmp_dir,
                 include_documentation_files=True,
                 include_tabular_summary_claims=False,
             )
-            p_claims = PaperClaimsResult(
-                paper_id="guards_test",
-                documents=[
-                    extract_claims_from_file(
-                        partial_csv, paper_id="guards_test", config=claim_cfg
-                    ),
-                    extract_claims_from_file(
-                        paper_txt, paper_id="guards_test", config=claim_cfg
-                    ),
-                ],
-            )
 
-            ver_rep = verify_paper(
-                p_claims, config=VerificationConfig(project_root=tmp_dir)
-            )
-
-            # Abstract & Results prose echoes must NEVER verify each other
-            echo_results = [
-                r
-                for r in ver_rep.results
-                if "42.5%" in r.verbatim_claim_text
-            ]
-            self.assertGreaterEqual(len(echo_results), 2)
-            for r in echo_results:
-                self.assertEqual(r.verdict, VERDICT_CANNOT_BE_ASSESSED)
-                self.assertEqual(
-                    r.assessment_gap_reason, GAP_PROSE_REPETITION_ONLY
-                )
-
-            # Claim citing Table 1 when Table 1 lacks fold-change -> indirect_evidence + Cannot be assessed
-            table1_res = [
-                r
-                for r in ver_rep.results
-                if "Table 1" in r.verbatim_claim_text
-            ][0]
-            self.assertEqual(table1_res.verdict, VERDICT_CANNOT_BE_ASSESSED)
-            self.assertEqual(table1_res.evidence_strength, EVIDENCE_INDIRECT)
-            self.assertEqual(
-                table1_res.assessment_gap_reason,
-                GAP_RELATED_TABLE_LACKS_VARIABLES,
-            )
-
-            # OCR-corrupted claim with apparent numeric discrepancy must resolve to Cannot be assessed, NOT Contradicted
-            table_acc = tmp_dir / "table_2_metrics.csv"
-            table_acc.write_text(
-                "model,accuracy_pct\nBaselineModel,88.0\n",
+            # 1. Lone unrelated dataset sharing only generic word "sample" must NOT match
+            lone_csv = tmp_dir / "lone.csv"
+            lone_csv.write_text("sample,temperature_kelvin\nA,300\nB,310\n", encoding="utf-8")
+            unrelated_txt = tmp_dir / "unrelated.txt"
+            unrelated_txt.write_text(
+                "Results\nWe found that catalyst yield increased by 45% in our sample.\n",
                 encoding="utf-8",
             )
-            ds_doc = extract_claims_from_file(
-                table_acc, paper_id="ocr_test", config=claim_cfg
-            )
-            ocr_claim = ScientificClaim(
-                claim_id="ocr_test::CLM-0001",
-                category="primary_finding",
-                verbatim_text="BaselineModel achieved accuracy of 81.0% inmergedOCRtokens.",
-                display_excerpt="BaselineModel achieved accuracy of 81.0% inmergedOCRtokens.",
-                provenance=ClaimProvenance(
-                    paper_id="ocr_test",
-                    source_file="manuscript.pdf",
-                    source_sha256="abc",
-                    document_role="main_document",
-                    section="results",
-                    page_number=1,
+            rep_lone = verify_paper(
+                PaperClaimsResult(
+                    paper_id="chem_01",
+                    documents=[
+                        extract_claims_from_file(lone_csv, paper_id="chem_01", config=claim_cfg),
+                        extract_claims_from_file(unrelated_txt, paper_id="chem_01", config=claim_cfg),
+                    ],
                 ),
-                evidence_reference_status="no_evidence_references_identified",
-                is_ambiguous=True,
-                uncertainty_reasons=["pdf_token_concatenation_artifact"],
-            )
-            ds_doc.claims.append(ocr_claim)
-            ocr_rep = verify_paper(
-                PaperClaimsResult(paper_id="ocr_test", documents=[ds_doc]),
                 config=VerificationConfig(project_root=tmp_dir),
             )
-            ocr_ver = [
-                r
-                for r in ocr_rep.results
-                if r.claim_id == "ocr_test::CLM-0001"
-            ][0]
-            self.assertEqual(ocr_ver.verdict, VERDICT_CANNOT_BE_ASSESSED)
-            self.assertEqual(
-                ocr_ver.assessment_gap_reason, GAP_AMBIGUOUS_OR_OCR_CORRUPTED
+            self.assertEqual(rep_lone.results[0].verdict, VERDICT_CANNOT_BE_ASSESSED)
+            self.assertEqual(rep_lone.results[0].evidence_strength, EVIDENCE_NONE)
+            self.assertEqual(rep_lone.results[0].matched_evidence, [])
+
+            # 2. Small-n (n=4 < 10) WITHOUT explicit table citation must be rejected;
+            #    AND numeric "1" column must NEVER be counted as binary positive!
+            small_csv = tmp_dir / "trials_metrics.csv"
+            small_csv.write_text(
+                "trial_id,stage_number,recovery_detected\n"
+                "T1,1,Yes\nT2,1,Yes\nT3,1,No\nT4,2,No\n",
+                encoding="utf-8",
             )
-            self.assertEqual(ocr_ver.confidence.level, CONFIDENCE_LOW)
+            uncited_small_txt = tmp_dir / "small_uncited.txt"
+            uncited_small_txt.write_text(
+                "Results\n"
+                "We found that recovery detected succeeded in 2 (50%) of these 4 trials.\n"
+                "As shown in Table 1, we found that stage number succeeded in 3 (75%) of these 4 trials.\n",
+                encoding="utf-8",
+            )
+            d_small = extract_claims_from_file(small_csv, paper_id="rob_02", config=claim_cfg)
+            d_small.dataset_references[0].inferred_artifact_id = "Table 1"
+            d_uncited = extract_claims_from_file(
+                uncited_small_txt, paper_id="rob_02", config=claim_cfg
+            )
+            rep_small = verify_paper(
+                PaperClaimsResult(paper_id="rob_02", documents=[d_small, d_uncited]),
+                config=VerificationConfig(project_root=tmp_dir),
+            )
+            # Claim 1 (uncited n=4) -> Cannot be assessed
+            self.assertEqual(rep_small.results[0].verdict, VERDICT_CANNOT_BE_ASSESSED)
+            # Claim 2 (tries to match numeric stage_number==1 three times) -> disqualified numeric column -> Cannot be assessed!
+            self.assertEqual(rep_small.results[1].verdict, VERDICT_CANNOT_BE_ASSESSED)
+
+            # 3. Tied semantic binary columns -> GAP_COLUMN_AMBIGUITY (never picks column fitting k!)
+            ambig_csv = tmp_dir / "ambig.csv"
+            ambig_rows = ["id,sensor_alpha_detected,sensor_beta_detected"] + [
+                f"S{i},{'Yes' if i <= 8 else 'No'},{'Yes' if i <= 5 else 'No'}"
+                for i in range(1, 11)
+            ]
+            ambig_csv.write_text("\n".join(ambig_rows) + "\n", encoding="utf-8")
+            ambig_txt = tmp_dir / "ambig.txt"
+            ambig_txt.write_text(
+                "Results\nAs shown in Table 1, we found that sensor signal was detected in 8 (80%) of these 10 trials.\n",
+                encoding="utf-8",
+            )
+            d_amb = extract_claims_from_file(ambig_csv, paper_id="rob_03", config=claim_cfg)
+            d_amb.dataset_references[0].inferred_artifact_id = "Table 1"
+            rep_amb = verify_paper(
+                PaperClaimsResult(
+                    paper_id="rob_03",
+                    documents=[
+                        d_amb,
+                        extract_claims_from_file(ambig_txt, paper_id="rob_03", config=claim_cfg),
+                    ],
+                ),
+                config=VerificationConfig(project_root=tmp_dir),
+            )
+            self.assertEqual(rep_amb.results[0].verdict, VERDICT_CANNOT_BE_ASSESSED)
+            self.assertEqual(
+                rep_amb.results[0].assessment_gap_reason, GAP_COLUMN_AMBIGUITY
+            )
+
+    def test_previously_excluded_numbers_20_95pct_checked_and_inconsistent_unexplained(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp_dir = Path(tmp_str)
+            claim_cfg = ClaimExtractionConfig(
+                project_root=tmp_dir,
+                include_documentation_files=True,
+                include_tabular_summary_claims=False,
+            )
+
+            # 1. Real values "95%" and "20" must NOT be ignored!
+            bench_csv = tmp_dir / "table_1_bench.csv"
+            bench_csv.write_text(
+                "controller,accuracy_pct,num_trials\nPolicyX,82.0,20\n",
+                encoding="utf-8",
+            )
+            bench_txt = tmp_dir / "bench.txt"
+            bench_txt.write_text(
+                "Results\n"
+                "As shown in Table 1, PolicyX achieved accuracy of 95% across 20 trials.\n",
+                encoding="utf-8",
+            )
+            d_b = extract_claims_from_file(bench_csv, paper_id="ml_01", config=claim_cfg)
+            d_b.dataset_references[0].inferred_artifact_id = "Table 1"
+            rep_b = verify_paper(
+                PaperClaimsResult(
+                    paper_id="ml_01",
+                    documents=[
+                        d_b,
+                        extract_claims_from_file(bench_txt, paper_id="ml_01", config=claim_cfg),
+                    ],
+                ),
+                config=VerificationConfig(project_root=tmp_dir),
+            )
+            # If 95% had been dropped, 20==20 alone would have falsely marked this Verified!
+            # Instead, 95% conflicts directly with PolicyX accuracy_pct=82.0% -> Contradicted!
+            self.assertEqual(rep_b.results[0].verdict, VERDICT_CONTRADICTED)
+            self.assertIn(
+                DISCREPANCY_SOURCE_DATA, rep_b.results[0].discrepancy_categories
+            )
+
+            # 2. Executed concordance calculation mismatch -> inconsistent_unexplained (NOT Contradicted, NOT Verified)
+            conc_csv = tmp_dir / "trials_log.csv"
+            conc_lines = ["sample_id,grasp_detected"] + [
+                f"S{i:02d},{'Present' if i <= 9 else 'Not detected'}"
+                for i in range(1, 13)
+            ]
+            conc_csv.write_text("\n".join(conc_lines) + "\n", encoding="utf-8")
+            conc_txt = tmp_dir / "conc.txt"
+            conc_txt.write_text(
+                "Results\n"
+                "As shown in Table 2, we found that grasp was detected in 7 (58%) of these 12 samples.\n",
+                encoding="utf-8",
+            )
+            d_c = extract_claims_from_file(conc_csv, paper_id="ml_02", config=claim_cfg)
+            d_c.dataset_references[0].inferred_artifact_id = "Table 2"
+            rep_c = verify_paper(
+                PaperClaimsResult(
+                    paper_id="ml_02",
+                    documents=[
+                        d_c,
+                        extract_claims_from_file(conc_txt, paper_id="ml_02", config=claim_cfg),
+                    ],
+                ),
+                config=VerificationConfig(project_root=tmp_dir),
+            )
+            r_unexp = rep_c.results[0]
+            self.assertEqual(r_unexp.verdict, VERDICT_CANNOT_BE_ASSESSED)
+            self.assertEqual(
+                r_unexp.assessment_gap_reason, GAP_INCONSISTENT_UNEXPLAINED
+            )
+            self.assertIn(
+                DISCREPANCY_INCONSISTENT_UNEXPLAINED,
+                r_unexp.discrepancy_categories,
+            )
+            self.assertIn(NON_FALSIFICATION_NOTICE, r_unexp.reasoning_summary)
+
+    def test_conservative_correction_handling_mention_vs_erroneous_value(self) -> None:
+        corr_claim = ScientificClaim(
+            claim_id="corr_p::CLM-0001",
+            category="limitation",
+            verbatim_text="In Table 2, for rs999111, the value under P Value should read 0.0004 instead of 0.04.",
+            display_excerpt="In Table 2, for rs999111, the value under P Value should read 0.0004 instead of 0.04.",
+            provenance=ClaimProvenance(
+                paper_id="corr_p",
+                source_file="supplements/correction.pdf",
+                source_sha256="c" * 64,
+                document_role="correction",
+                section="correction_notice",
+                page_number=1,
+            ),
+            evidence_reference_status="has_supporting_references",
+            supporting_references=[SupportingReference("table", "Table 2")],
+        )
+        # Claim A merely mentions rs999111 without quoting an erroneous number -> Cannot be assessed!
+        mention_claim = ScientificClaim(
+            claim_id="corr_p::CLM-0002",
+            category="methodological_claim",
+            verbatim_text="We genotyped locus rs999111 in the validation cohort.",
+            display_excerpt="We genotyped locus rs999111 in the validation cohort.",
+            provenance=ClaimProvenance(
+                paper_id="corr_p",
+                source_file="paper.pdf",
+                source_sha256="p" * 64,
+                document_role="main_document",
+                section="methods",
+                page_number=2,
+            ),
+            evidence_reference_status="no_evidence_references_identified",
+        )
+        # Claim B quotes the superseded erroneous P-value 0.04 -> Contradicted!
+        wrong_val_claim = ScientificClaim(
+            claim_id="corr_p::CLM-0003",
+            category="secondary_finding",
+            verbatim_text="Locus rs999111 was associated with outcome (P = 0.04).",
+            display_excerpt="Locus rs999111 was associated with outcome (P = 0.04).",
+            provenance=ClaimProvenance(
+                paper_id="corr_p",
+                source_file="paper.pdf",
+                source_sha256="p" * 64,
+                document_role="main_document",
+                section="results",
+                page_number=3,
+            ),
+            evidence_reference_status="no_evidence_references_identified",
+        )
+
+        from src.claim_extractor import DocumentClaimsResult
+
+        doc_bundle = DocumentClaimsResult(
+            paper_id="corr_p",
+            source_file="paper.pdf",
+            source_sha256="p" * 64,
+            document_role="main_document",
+            reader_status="ok",
+            claims=[corr_claim, mention_claim, wrong_val_claim],
+        )
+        rep = verify_paper(PaperClaimsResult(paper_id="corr_p", documents=[doc_bundle]))
+        by_id = {r.claim_id: r for r in rep.results}
+
+        self.assertEqual(
+            by_id["corr_p::CLM-0002"].verdict, VERDICT_CANNOT_BE_ASSESSED
+        )
+        self.assertEqual(
+            by_id["corr_p::CLM-0002"].assessment_gap_reason,
+            GAP_AFFECTED_BY_CORRECTION,
+        )
+        self.assertEqual(by_id["corr_p::CLM-0003"].verdict, VERDICT_CONTRADICTED)
+        self.assertIn(
+            DISCREPANCY_PUBLISHED_REPORTING,
+            by_id["corr_p::CLM-0003"].discrepancy_categories,
+        )
 
 
-class TestEvidenceVerifierFiveStarterPapersEndToEnd(unittest.TestCase):
-    """End-to-end assertions for specific values, origins, calculations, and SHA-256 immutability."""
+class TestStage1FiveStarterPapersEndToEnd(unittest.TestCase):
+    """End-to-end validation across all five starter papers under Stage 1 strict rules."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -421,220 +502,210 @@ class TestEvidenceVerifierFiveStarterPapersEndToEnd(unittest.TestCase):
         cls.after_snapshot = _snapshot_directory(cls.papers_dir)
         cls.papers_by_id = {p.paper_id: p for p in cls.report.papers}
 
-    def test_zero_original_files_modified_and_strict_json_serialization(self) -> None:
-        self.assertEqual(self.before_snapshot, self.after_snapshot)
-        self.assertEqual(len(self.report.papers), 5)
-
-        with tempfile.TemporaryDirectory() as tmp_str:
-            out_path = Path(tmp_str) / "evidence_verification.json"
-            save_verification_report(self.report, out_path)
-            loaded = json.loads(out_path.read_text(encoding="utf-8"))
-
-        self.assertEqual(loaded["summary"]["total_papers"], 5)
-        for paper in self.report.papers:
-            for res in paper.results:
-                self.assertIn(res.verdict, VALID_FINAL_VERDICTS)
-                self.assertNotIn("score", res.confidence.to_dict())
-
-    def test_paper_01_meigs_2008_specific_calculations_origins_and_decomposition(
+    def test_all_38_files_unchanged_and_deterministic_payload_has_no_timestamp(
         self,
     ) -> None:
+        self.assertEqual(len(self.before_snapshot), 38)
+        self.assertEqual(self.before_snapshot, self.after_snapshot)
+
+        payload = self.report.to_dict()
+        self.assertNotIn("generated_at", payload)
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            out_file = Path(tmp_str) / "verification.json"
+            save_verification_report(self.report, out_file)
+            loaded = json.loads(out_file.read_text(encoding="utf-8"))
+
+        self.assertEqual(loaded["summary"]["total_papers"], 5)
+        self.assertEqual(loaded["summary"]["total_claims"], 303)
+        for p in self.report.papers:
+            for r in p.results:
+                self.assertIn(r.verdict, VALID_FINAL_VERDICTS)
+                if r.verdict == VERDICT_VERIFIED:
+                    # No Verified parent claim in the starter collection is merely self-row internal consistency
+                    self.assertEqual(
+                        r.independence, INDEPENDENCE_INDEPENDENT_SOURCE
+                    )
+
+    def test_paper_01_meigs_verified_claims_and_preserved_subclaims(self) -> None:
         p1 = self.papers_by_id["01_Meigs_2008_Type_2_Diabetes"]
         by_id = {r.claim_id: r for r in p1.results}
 
-        # 1. Figure 1B cohort partition & percentages: 605 + 1562 + 267 = 2434 (24.9%, 64.2%, 11.0%)
+        # CLM-0023 & CLM-0027 have 100% assertion coverage against companion tables -> Verified!
         clm_27 = by_id["01_Meigs_2008_Type_2_Diabetes::CLM-0027"]
         self.assertEqual(clm_27.verdict, VERDICT_VERIFIED)
+        self.assertEqual(clm_27.independence, INDEPENDENCE_INDEPENDENT_SOURCE)
         self.assertEqual(
             clm_27.verification_scope, SCOPE_PUBLISHED_REPORT_CONSISTENCY
         )
         self.assertEqual(clm_27.confidence.level, CONFIDENCE_MODERATE)
         self.assertEqual(
-            clm_27.matched_evidence[0].source_file,
-            "Data/AI_Robotix_Hackathon_Papers/01_Meigs_2008_Type_2_Diabetes/data/figure_1b_diabetes_incidence_counts.csv",
-        )
-        self.assertEqual(
-            clm_27.matched_evidence[0].evidence_origin,
-            ORIGIN_PUBLISHED_TABLE_OR_FIGURE,
-        )
-        self.assertEqual(
             clm_27.checks[0].observed_or_computed_value["sum_participants"],
             2434,
         )
+
+        clm_23 = by_id["01_Meigs_2008_Type_2_Diabetes::CLM-0023"]
+        self.assertEqual(clm_23.verdict, VERDICT_VERIFIED)
+        self.assertEqual(clm_23.independence, INDEPENDENCE_INDEPENDENT_SOURCE)
+
+        # CLM-0026 has verified stratum counts/cutoffs PLUS unchecked "28-year" follow-up duration ->
+        # parent rolls up conservatively to Cannot be assessed while preserving ::U01!
+        clm_26 = by_id["01_Meigs_2008_Type_2_Diabetes::CLM-0026"]
+        self.assertEqual(clm_26.verdict, VERDICT_CANNOT_BE_ASSESSED)
         self.assertEqual(
-            clm_27.checks[0].observed_or_computed_value["computed_percentages"],
-            [24.86, 64.17, 10.97],
+            clm_26.independently_verified_subclaim_ids,
+            ["01_Meigs_2008_Type_2_Diabetes::CLM-0026::U01"],
         )
 
-        # 2. Compound claim CLM-0022: Unit 1 (sex-adjusted C-statistic 0.534 -> 0.581, P=0.01) Verified,
-        # Unit 2 (relative IDI 12%) Cannot be assessed -> preserved in verified_subclaim_ids!
+        # CLM-0022 preserves ::U01 (0.534 -> 0.581, P=0.01) while keeping ::U02 (12% IDI) unassessed
         clm_22 = by_id["01_Meigs_2008_Type_2_Diabetes::CLM-0022"]
-        self.assertTrue(clm_22.is_decomposed)
         self.assertEqual(clm_22.verdict, VERDICT_CANNOT_BE_ASSESSED)
-        self.assertIn(
-            "01_Meigs_2008_Type_2_Diabetes::CLM-0022::U01",
-            clm_22.verified_subclaim_ids,
-        )
-        u1 = clm_22.atomic_results[0]
-        self.assertEqual(u1.verdict, VERDICT_VERIFIED)
         self.assertEqual(
-            u1.verification_scope, SCOPE_PUBLISHED_REPORT_CONSISTENCY
-        )
-        self.assertTrue(
-            any(c.modality == "qualitative" and c.passed for c in u1.checks)
+            clm_22.independently_verified_subclaim_ids,
+            ["01_Meigs_2008_Type_2_Diabetes::CLM-0022::U01"],
         )
 
-    def test_paper_02_cohen_2018_author_workbook_streaming_concordance(self) -> None:
+        # Self-row tabular claims preserve internal consistency subclaim without falsely verifying parent!
+        clm_04 = by_id["01_Meigs_2008_Type_2_Diabetes::CLM-0004"]
+        self.assertEqual(clm_04.verdict, VERDICT_CANNOT_BE_ASSESSED)
+        self.assertEqual(
+            clm_04.internal_consistency_subclaim_ids,
+            ["01_Meigs_2008_Type_2_Diabetes::CLM-0004::U01"],
+        )
+        self.assertEqual(
+            clm_04.atomic_results[0].verification_scope,
+            SCOPE_INTERNAL_ARITHMETIC,
+        )
+
+    def test_paper_02_cohen_author_workbook_semantic_binary_concordance(
+        self,
+    ) -> None:
         p2 = self.papers_by_id["02_Cohen_2018_CancerSEEK"]
         by_id = {r.claim_id: r for r in p2.results}
 
-        # CLM-0035: "138 (90%) of these 153 cases (table S7)" streamed from author workbook
+        # CLM-0035: explicitly cites table S7; all 3 numbers (138, 90%, 153) verified!
         clm_35 = by_id["02_Cohen_2018_CancerSEEK::CLM-0035"]
         self.assertEqual(clm_35.verdict, VERDICT_VERIFIED)
-        self.assertEqual(
-            clm_35.verification_scope, SCOPE_AUTHOR_PROCESSED_DATA
-        )
+        self.assertEqual(clm_35.independence, INDEPENDENCE_INDEPENDENT_SOURCE)
+        self.assertEqual(clm_35.verification_scope, SCOPE_AUTHOR_PROCESSED_DATA)
         self.assertEqual(clm_35.confidence.level, CONFIDENCE_HIGH)
-        ev = clm_35.matched_evidence[0]
-        self.assertEqual(
-            ev.source_file,
-            "Data/AI_Robotix_Hackathon_Papers/02_Cohen_2018_CancerSEEK/data/supplementary_tables_S1_to_S11.xlsx",
-        )
-        self.assertEqual(ev.worksheet_or_object, "Table S7")
-        self.assertEqual(ev.evidence_origin, ORIGIN_AUTHOR_PROCESSED_DATA)
         obs = clm_35.checks[0].observed_or_computed_value
         self.assertEqual(obs["total_rows"], 153)
         self.assertEqual(obs["positive_rows"], 138)
-        self.assertAlmostEqual(obs["computed_pct"], 90.2, places=1)
+        self.assertEqual(
+            obs["selected_column"], "Mutation identified in tumor tissue"
+        )
 
-    def test_paper_03_strittmatter_1993_denominator_separation_and_simplex_sums(
-        self,
-    ) -> None:
+        # CLM-0034 (uncited "153 patients in whom ctDNA could be detected at statistically significant levels")
+        # must NOT be falsely verified!
+        clm_34 = by_id["02_Cohen_2018_CancerSEEK::CLM-0034"]
+        self.assertEqual(clm_34.verdict, VERDICT_CANNOT_BE_ASSESSED)
+
+    def test_paper_03_strittmatter_unchecked_z_statistic_not_hidden(self) -> None:
         p3 = self.papers_by_id["03_Strittmatter_1993_APOE_Alzheimers"]
         by_id = {r.claim_id: r for r in p3.results}
 
-        # CLM-0012: 30 one-per-family cases (0.50) vs 91 controls (0.16);
-        # carries 'low' confidence due to 1993 PDF OCR token concatenation artifact,
-        # while recording Z=2.44 pedigree limitation.
-        clm_12 = by_id["03_Strittmatter_1993_APOE_Alzheimers::CLM-0012"]
-        self.assertEqual(clm_12.verdict, VERDICT_VERIFIED)
-        self.assertEqual(
-            clm_12.verification_scope, SCOPE_PUBLISHED_REPORT_CONSISTENCY
-        )
-        self.assertEqual(clm_12.confidence.level, CONFIDENCE_LOW)
-        self.assertIn("pdf_token_concatenation_artifact", clm_12.uncertainty_flags)
-        self.assertTrue(
-            clm_12.matched_evidence[0].source_file.endswith(
-                "reported_e4_frequency_one_patient_per_family.csv"
+        # CLM-0006 & CLM-0012 assert 30/91 frequencies AND unchecked (Z = 2.44, P = 0.014) ->
+        # Parent rolls up to Cannot be assessed while preserving ::U01 as independently Verified!
+        for cid in (
+            "03_Strittmatter_1993_APOE_Alzheimers::CLM-0006",
+            "03_Strittmatter_1993_APOE_Alzheimers::CLM-0012",
+        ):
+            res = by_id[cid]
+            self.assertEqual(res.verdict, VERDICT_CANNOT_BE_ASSESSED)
+            self.assertEqual(
+                res.assessment_gap_reason, GAP_PARTIAL_COMPOUND_VERIFICATION
             )
-        )
-        self.assertEqual(
-            clm_12.checks[0].observed_or_computed_value,
-            {"cases": (30, 0.5), "controls": (91, 0.16)},
-        )
-        self.assertTrue(
-            any("2.44" in lim for lim in clm_12.limitations_and_assumptions)
-        )
+            self.assertEqual(
+                res.independently_verified_subclaim_ids, [f"{cid}::U01"]
+            )
+            self.assertEqual(
+                res.atomic_results[0].checks[0].observed_or_computed_value,
+                {"cases": (30, 0.5), "controls": (91, 0.16)},
+            )
 
-        # CLM-0005: Clean CSV Table 1 E4 allele row simplex check -> 'moderate' confidence cap
+        # Table 1 allele simplex check is preserved strictly as internal_consistency
         clm_05 = by_id["03_Strittmatter_1993_APOE_Alzheimers::CLM-0005"]
-        self.assertEqual(clm_05.verdict, VERDICT_VERIFIED)
-        self.assertEqual(clm_05.confidence.level, CONFIDENCE_MODERATE)
-        self.assertEqual(len(clm_05.checks), 3)
+        self.assertEqual(clm_05.verdict, VERDICT_CANNOT_BE_ASSESSED)
         self.assertEqual(
-            [c.observed_or_computed_value for c in clm_05.checks],
-            [1.0, 0.99, 1.0],
+            clm_05.internal_consistency_subclaim_ids,
+            ["03_Strittmatter_1993_APOE_Alzheimers::CLM-0005::U01"],
         )
 
-    def test_paper_04_parsons_2008_rda_cross_check_and_superlative_ranking(
-        self,
-    ) -> None:
+        # Cohort-vs-control single-allele frequencies (0.50 vs 0.16) must NOT be summed as a simplex
+        clm_01 = by_id["03_Strittmatter_1993_APOE_Alzheimers::CLM-0001"]
+        self.assertNotIn(
+            DISCREPANCY_INCONSISTENT_UNEXPLAINED,
+            clm_01.discrepancy_categories,
+        )
+
+    def test_paper_04_parsons_full_range_coverage_and_rda_subclaims(self) -> None:
         p4 = self.papers_by_id["04_Parsons_2008_Glioblastoma"]
         by_id = {r.claim_id: r for r in p4.results}
 
-        # CLM-0003: CDKN2A 11/22 deletions = 50% cross-checked directly against ParsonsGBM08.rda (GeneAlterGBM)
-        clm_03 = by_id["04_Parsons_2008_Glioblastoma::CLM-0003"]
-        self.assertEqual(clm_03.verdict, VERDICT_VERIFIED)
-        self.assertEqual(clm_03.verification_scope, SCOPE_AUTHOR_PROCESSED_DATA)
-        self.assertEqual(clm_03.confidence.level, CONFIDENCE_HIGH)
-        rda_evs = [
-            ev
-            for ev in clm_03.matched_evidence
-            if ev.source_file.endswith("ParsonsGBM08.rda")
-        ]
-        self.assertEqual(len(rda_evs), 1)
-        self.assertEqual(rda_evs[0].worksheet_or_object, "GeneAlterGBM")
-        self.assertEqual(rda_evs[0].evidence_origin, ORIGIN_AUTHOR_PROCESSED_DATA)
-        del_chk = [
-            c
-            for c in clm_03.checks
-            if "deletion_tumor_count=11/22" in c.claimed_expression
-            and c.check_type == "cross_dataset_discovery_screen_count"
-        ][0]
-        self.assertEqual(del_chk.observed_or_computed_value, 11)
-
-        # CLM-0011: PIK3CA 10/105 = 9.52% -> 10% (integer half-ULP rounding check)
-        clm_11 = by_id["04_Parsons_2008_Glioblastoma::CLM-0011"]
-        self.assertEqual(clm_11.verdict, VERDICT_VERIFIED)
-
-        # CLM-0034: Qualitative superlative ("most frequently altered were CDKN2A (altered in 50% of GBMs)...")
+        # CLM-0034: 100% of exact (50%) and interval range assertions (30-40%, 12-15%, 8-10%) + superlative verified!
         clm_34 = by_id["04_Parsons_2008_Glioblastoma::CLM-0034"]
         self.assertEqual(clm_34.verdict, VERDICT_VERIFIED)
+        self.assertEqual(clm_34.independence, INDEPENDENCE_INDEPENDENT_SOURCE)
         self.assertEqual(
             clm_34.verification_scope, SCOPE_PUBLISHED_REPORT_CONSISTENCY
         )
-        sup_chk = [
-            c for c in clm_34.checks if c.check_type == "superlative_ranking_check"
-        ][0]
-        self.assertEqual(sup_chk.modality, "qualitative")
+        self.assertEqual(len(clm_34.checks), 5)
+
+        # CLM-0003 (CDKN2A): ::U01 independently verified against ParsonsGBM08.rda (11/22 Del),
+        # ::U02 internal ratio consistency, ::U03 unchecked passenger_probability=<0.01 -> parent Cannot be assessed!
+        clm_03 = by_id["04_Parsons_2008_Glioblastoma::CLM-0003"]
+        self.assertEqual(clm_03.verdict, VERDICT_CANNOT_BE_ASSESSED)
         self.assertEqual(
-            sup_chk.observed_or_computed_value,
-            {"top_gene": "CDKN2A", "observed_pct": 50.0, "table_max_pct": 50.0},
+            clm_03.independently_verified_subclaim_ids,
+            ["04_Parsons_2008_Glioblastoma::CLM-0003::U01"],
+        )
+        self.assertEqual(
+            clm_03.atomic_results[0].verification_scope,
+            SCOPE_AUTHOR_PROCESSED_DATA,
+        )
+        self.assertEqual(
+            clm_03.atomic_results[0].confidence.level, CONFIDENCE_HIGH
         )
 
-    def test_paper_05_mathys_2019_subject_streaming_bonferroni_and_correction(
-        self,
-    ) -> None:
+    def test_paper_05_mathys_panel_split_and_bonferroni_assumption(self) -> None:
         p5 = self.papers_by_id["05_Mathys_2019_Alzheimers_Single_Cell"]
         by_id = {r.claim_id: r for r in p5.results}
 
-        # 1. CLM-0040: "Phenotypic clustering of 48 individuals" streamed from supplementary_table_01.xlsx (sheet S1)
+        # CLM-0040: Panel a (48 individuals) independently Verified against S1,
+        # Panel b (FDR < 0.01 / 0.05 DEG counts) Cannot be assessed -> parent Cannot be assessed!
         clm_40 = by_id["05_Mathys_2019_Alzheimers_Single_Cell::CLM-0040"]
-        self.assertEqual(clm_40.verdict, VERDICT_VERIFIED)
-        self.assertEqual(clm_40.verification_scope, SCOPE_AUTHOR_PROCESSED_DATA)
-        self.assertEqual(clm_40.confidence.level, CONFIDENCE_HIGH)
-        self.assertEqual(clm_40.matched_evidence[0].worksheet_or_object, "S1")
-        self.assertEqual(clm_40.checks[0].observed_or_computed_value, 48)
-
-        # 2. CLM-0001: Ex cell-type Bonferroni p-value recomputation (m=6 cell types)
-        clm_01 = by_id["05_Mathys_2019_Alzheimers_Single_Cell::CLM-0001"]
-        self.assertEqual(clm_01.verdict, VERDICT_VERIFIED)
-        self.assertEqual(clm_01.verification_scope, SCOPE_AUTHOR_PROCESSED_DATA)
+        self.assertEqual(clm_40.verdict, VERDICT_CANNOT_BE_ASSESSED)
         self.assertEqual(
-            clm_01.checks[0].check_type, "multiple_comparison_bonferroni_check"
+            clm_40.independently_verified_subclaim_ids,
+            ["05_Mathys_2019_Alzheimers_Single_Cell::CLM-0040::U01"],
         )
-        self.assertAlmostEqual(
-            clm_01.checks[0].observed_or_computed_value,
-            4.49704265151444e-24,
-            places=30,
+        self.assertEqual(
+            clm_40.atomic_results[0].checks[0].observed_or_computed_value, 48
         )
 
-        # 3. Author correction claims carry 'correction_notice' source_type and conservative unassessed status
-        corr_results = [
-            r
-            for r in p5.results
-            if r.claim_provenance.document_role == "correction"
-        ]
-        self.assertEqual(len(corr_results), 3)
-        for cr in corr_results:
-            self.assertEqual(cr.verdict, VERDICT_CANNOT_BE_ASSESSED)
-            self.assertEqual(
-                cr.matched_evidence[0].source_type, "correction_notice"
-            )
-            self.assertEqual(
-                cr.matched_evidence[0].evidence_origin,
-                ORIGIN_PUBLISHED_TABLE_OR_FIGURE,
-            )
+        # CLM-0001: Bonferroni check preserved strictly as internal_consistency with explicit m=6 assumption!
+        clm_01 = by_id["05_Mathys_2019_Alzheimers_Single_Cell::CLM-0001"]
+        self.assertEqual(clm_01.verdict, VERDICT_CANNOT_BE_ASSESSED)
+        self.assertEqual(
+            clm_01.internal_consistency_subclaim_ids,
+            ["05_Mathys_2019_Alzheimers_Single_Cell::CLM-0001::U01"],
+        )
+        self.assertTrue(
+            any("m=6" in asm for asm in clm_01.assumptions),
+            f"Expected explicit m=6 Bonferroni assumption in {clm_01.assumptions}",
+        )
+
+        # Bibliographic reference entry (Davies, G. et al. 300,486 individuals) must be classified as external literature, not mismatched against Mathys S1 (n=48)
+        clm_69 = by_id["05_Mathys_2019_Alzheimers_Single_Cell::CLM-0069"]
+        self.assertEqual(clm_69.verdict, VERDICT_CANNOT_BE_ASSESSED)
+        self.assertEqual(
+            clm_69.assessment_gap_reason, GAP_EXTERNAL_LITERATURE
+        )
+        self.assertNotIn(
+            DISCREPANCY_INCONSISTENT_UNEXPLAINED,
+            clm_69.discrepancy_categories,
+        )
 
 
 if __name__ == "__main__":
