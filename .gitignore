@@ -5,3 +5,12 @@ __pycache__/
 outputs/
 Data/
 *.py[cod]
+
+# Uploaded articles and their isolated analyses (New analysis)
+workspace/
+
+# Not published: evaluation pools/labels, official deliverables, local backups
+eval/
+deliverables/
+evidence_verifier_baseline_3335.py
+evidence_verifier_stage1_recovered.py

@@ -1,0 +1,328 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "domingrix/collection_summary.schema.json",
+  "title": "DOMINGRIX AI collection summary",
+  "description": "Schema 1.0.0 (revision 2, after G3 audit) for the exportable collection summary (DOSSIER_SPEC.md section 6). Figures derive from the paper dossiers; cross-paper semantic comparison is explicitly NOT_ASSESSED.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "artifact_type",
+    "schema_version",
+    "rules_version",
+    "language",
+    "generator",
+    "inputs",
+    "content_hash",
+    "payload"
+  ],
+  "properties": {
+    "artifact_type": {
+      "const": "domingrix_collection_summary"
+    },
+    "schema_version": {
+      "const": "1.0.0"
+    },
+    "rules_version": {
+      "type": "string",
+      "pattern": "^\\d+\\.\\d+\\.\\d+$"
+    },
+    "language": {
+      "enum": [
+        "en",
+        "es"
+      ]
+    },
+    "generator": {
+      "$ref": "dossier.schema.json#/$defs/generator"
+    },
+    "inputs": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "run_index",
+        "dossiers"
+      ],
+      "properties": {
+        "run_index": {
+          "$ref": "dossier.schema.json#/$defs/artifact_ref"
+        },
+        "dossiers": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "dossier.schema.json#/$defs/artifact_ref"
+          }
+        }
+      }
+    },
+    "content_hash": {
+      "$ref": "dossier.schema.json#/$defs/sha256"
+    },
+    "generated_at": {
+      "type": "string"
+    },
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "papers",
+        "concordant_findings",
+        "cross_paper_contradictions",
+        "shared_data",
+        "additional_evidence_needed",
+        "general_limitations"
+      ],
+      "properties": {
+        "papers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "paper_id",
+              "dossier_path",
+              "dossier_content_hash",
+              "n_claims",
+              "n_principal",
+              "verdicts",
+              "statuses",
+              "recommendation_category",
+              "support_basis",
+              "claims_with_executed_scientific_check"
+            ],
+            "properties": {
+              "paper_id": {
+                "type": "string"
+              },
+              "dossier_path": {
+                "type": "string"
+              },
+              "dossier_content_hash": {
+                "$ref": "dossier.schema.json#/$defs/sha256"
+              },
+              "n_claims": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "n_principal": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 10
+              },
+              "verdicts": {
+                "type": "object",
+                "propertyNames": {
+                  "enum": [
+                    "Verified",
+                    "Contradicted",
+                    "Cannot be assessed"
+                  ]
+                },
+                "additionalProperties": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "statuses": {
+                "$ref": "dossier.schema.json#/$defs/status_counts"
+              },
+              "recommendation_category": {
+                "enum": [
+                  "CLARIFICATION_REQUESTED",
+                  "ADDITIONAL_MATERIALS_REQUESTED",
+                  "NOT_DETERMINABLE"
+                ],
+                "description": "Technical category; not a journal decision."
+              },
+              "support_basis": {
+                "enum": [
+                  "independent_evidence",
+                  "internal_evidence_only",
+                  "documented_absence",
+                  "none"
+                ]
+              },
+              "claims_with_executed_scientific_check": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Count only; never converted into a judgement."
+              }
+            }
+          }
+        },
+        "concordant_findings": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "statement",
+            "shared_terms"
+          ],
+          "properties": {
+            "status": {
+              "const": "NOT_ASSESSED"
+            },
+            "statement": {
+              "$ref": "dossier.schema.json#/$defs/text_block"
+            },
+            "shared_terms": {
+              "description": "Only verifiable exact coincidences: the same term appears literally in verified quotes of principal claims from >= 2 papers. This is NOT a semantic concordance assessment; concordance status stays NOT_ASSESSED. May be empty.",
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "term",
+                  "match_type",
+                  "occurrences"
+                ],
+                "properties": {
+                  "term": {
+                    "type": "string"
+                  },
+                  "match_type": {
+                    "const": "exact_token_in_verified_quote"
+                  },
+                  "occurrences": {
+                    "type": "array",
+                    "minItems": 2,
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "paper_id",
+                        "principal_number",
+                        "citation_id"
+                      ],
+                      "properties": {
+                        "paper_id": {
+                          "type": "string"
+                        },
+                        "principal_number": {
+                          "type": "string"
+                        },
+                        "citation_id": {
+                          "$ref": "dossier.schema.json#/$defs/citation_id"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "cross_paper_contradictions": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "statement",
+            "within_paper_reporting_problems"
+          ],
+          "properties": {
+            "status": {
+              "const": "NOT_ASSESSED"
+            },
+            "statement": {
+              "$ref": "dossier.schema.json#/$defs/text_block"
+            },
+            "within_paper_reporting_problems": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        },
+        "shared_data": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "identical_files_across_papers",
+            "data_materials_by_paper"
+          ],
+          "properties": {
+            "identical_files_across_papers": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "sha256",
+                  "files"
+                ],
+                "properties": {
+                  "sha256": {
+                    "$ref": "dossier.schema.json#/$defs/sha256"
+                  },
+                  "files": {
+                    "type": "array",
+                    "minItems": 2,
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            },
+            "data_materials_by_paper": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "description": "Counts by material_type / evidence_origin.",
+                "additionalProperties": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          }
+        },
+        "additional_evidence_needed": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "paper_id",
+              "source_code",
+              "n_issues",
+              "n_claims",
+              "question_ids"
+            ],
+            "properties": {
+              "paper_id": {
+                "type": "string"
+              },
+              "source_code": {
+                "type": "string"
+              },
+              "n_issues": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "n_claims": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "question_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "general_limitations": {
+          "type": "array",
+          "items": {
+            "$ref": "dossier.schema.json#/$defs/text_block"
+          }
+        }
+      }
+    }
+  }
+}

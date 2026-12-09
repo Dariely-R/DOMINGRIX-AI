@@ -1,0 +1,7 @@
+# Versions used to generate and test run 0eea8c2502bf9424 (Python 3.15.2, Windows 11).
+pypdf==7.3.1
+openpyxl==3.1.5
+xlrd==2.0.2
+rdata==1.1.0
+python-docx==1.2.0
+pytest==9.2.0

@@ -1,0 +1,1419 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "domingrix/dossier.schema.json",
+  "title": "DOMINGRIX AI paper dossier",
+  "description": "Schema 1.0.0 (revision 2, after G3 audit) for one paper dossier (DOSSIER_SPEC.md). Every text block carries a template_id or a source reference; nothing is free-form.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "artifact_type",
+    "schema_version",
+    "rules_version",
+    "language",
+    "generator",
+    "inputs",
+    "content_hash",
+    "payload"
+  ],
+  "properties": {
+    "artifact_type": {
+      "const": "domingrix_paper_dossier"
+    },
+    "schema_version": {
+      "const": "1.0.0"
+    },
+    "rules_version": {
+      "type": "string",
+      "pattern": "^\\d+\\.\\d+\\.\\d+$"
+    },
+    "language": {
+      "enum": [
+        "en",
+        "es"
+      ],
+      "description": "Template language. 'en' is the default. 'es' uses a human-written Spanish template catalogue; verbatim artifact texts and quotes are never translated."
+    },
+    "generator": {
+      "$ref": "#/$defs/generator"
+    },
+    "inputs": {
+      "$ref": "#/$defs/paper_inputs"
+    },
+    "content_hash": {
+      "$ref": "#/$defs/sha256"
+    },
+    "generated_at": {
+      "type": "string",
+      "description": "Outside content_hash; informational only."
+    },
+    "payload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "paper",
+        "summary",
+        "principal_claims",
+        "claim_assessments",
+        "data_check",
+        "code_check",
+        "information_gaps",
+        "reporting_problems",
+        "scope_and_pipeline_notes",
+        "unclassified_phase6_notes",
+        "author_questions",
+        "author_questions_overflow",
+        "editorial_recommendation",
+        "all_claims",
+        "citations",
+        "limitations"
+      ],
+      "properties": {
+        "paper": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "paper_id",
+            "paper_label",
+            "label_basis",
+            "documents",
+            "datasets"
+          ],
+          "properties": {
+            "paper_id": {
+              "type": "string"
+            },
+            "paper_label": {
+              "type": "string"
+            },
+            "label_basis": {
+              "const": "folder_name",
+              "description": "No bibliographic metadata is available; the label derives from the folder name."
+            },
+            "documents": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/file_ref"
+              }
+            },
+            "datasets": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/file_ref"
+              }
+            }
+          }
+        },
+        "summary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "sentences",
+            "word_count"
+          ],
+          "properties": {
+            "sentences": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/text_block"
+              }
+            },
+            "word_count": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 150
+            }
+          }
+        },
+        "principal_claims": {
+          "type": "array",
+          "maxItems": 10,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "number",
+              "claim_ref",
+              "claim_uid",
+              "category",
+              "selection_rule",
+              "citation_id",
+              "is_ambiguous",
+              "uncertainty_reasons"
+            ],
+            "properties": {
+              "number": {
+                "type": "string",
+                "pattern": "^C([1-9]|10)$"
+              },
+              "claim_ref": {
+                "type": "string"
+              },
+              "claim_uid": {
+                "$ref": "#/$defs/sha256"
+              },
+              "category": {
+                "enum": [
+                  "primary_finding",
+                  "secondary_finding"
+                ]
+              },
+              "selection_rule": {
+                "enum": [
+                  "primary_finding_document_order",
+                  "secondary_prose_document_order"
+                ]
+              },
+              "citation_id": {
+                "$ref": "#/$defs/citation_id"
+              },
+              "is_ambiguous": {
+                "type": [
+                  "boolean",
+                  "null"
+                ]
+              },
+              "uncertainty_reasons": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "claim_assessments": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/claim_assessment"
+          }
+        },
+        "data_check": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "data_materials",
+            "scientific_checks_summary",
+            "provenance"
+          ],
+          "properties": {
+            "data_materials": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "file",
+                  "material_type",
+                  "used_as_evidence_by"
+                ],
+                "properties": {
+                  "file": {
+                    "$ref": "#/$defs/file_ref"
+                  },
+                  "material_type": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "used_as_evidence_by": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            },
+            "scientific_checks_summary": {
+              "type": "object",
+              "description": "Counts by check category and Phase 6 status. Provenance is never included here.",
+              "propertyNames": {
+                "enum": [
+                  "transcription",
+                  "internal_consistency",
+                  "recomputation_from_counts",
+                  "original_analysis_reproduction"
+                ]
+              },
+              "additionalProperties": {
+                "$ref": "#/$defs/status_counts"
+              }
+            },
+            "provenance": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "notice",
+                "checks_by_status"
+              ],
+              "properties": {
+                "notice": {
+                  "$ref": "#/$defs/text_block"
+                },
+                "checks_by_status": {
+                  "$ref": "#/$defs/status_counts"
+                }
+              }
+            }
+          }
+        },
+        "code_check": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state",
+            "statement",
+            "code_files",
+            "package_materials",
+            "availability_mentions"
+          ],
+          "properties": {
+            "state": {
+              "enum": [
+                "CODE_ABSENT",
+                "CODE_AVAILABLE_NOT_EXECUTED"
+              ],
+              "description": "CODE_EXECUTED_WITH_RESULTS is reserved and not emitted in 1.0.0: the system never executes code."
+            },
+            "statement": {
+              "$ref": "#/$defs/text_block"
+            },
+            "code_files": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/file_ref"
+              }
+            },
+            "package_materials": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/file_ref"
+              }
+            },
+            "availability_mentions": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "citation_id",
+                  "status"
+                ],
+                "properties": {
+                  "citation_id": {
+                    "$ref": "#/$defs/citation_id"
+                  },
+                  "status": {
+                    "const": "mentioned_not_retrieved"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "information_gaps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/issue"
+          }
+        },
+        "reporting_problems": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/issue"
+          }
+        },
+        "scope_and_pipeline_notes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/issue"
+          }
+        },
+        "unclassified_phase6_notes": {
+          "type": "array",
+          "description": "Phase 6 NOT_ASSESSABLE checks with free-text explanations. Shown verbatim; NOT classified as information gaps or reporting problems; never trigger questions or recommendations.",
+          "items": {
+            "$ref": "#/$defs/phase6_note"
+          }
+        },
+        "author_questions": {
+          "type": "array",
+          "maxItems": 10,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "question_id",
+              "template_id",
+              "text",
+              "issue_ids",
+              "claim_uids"
+            ],
+            "properties": {
+              "question_id": {
+                "type": "string",
+                "pattern": "^AQ-\\d{2}$"
+              },
+              "template_id": {
+                "enum": [
+                  "Q-DATA-01",
+                  "Q-VARS-01",
+                  "Q-ANALYSIS-01",
+                  "Q-COMPOUND-01",
+                  "Q-DISC-01"
+                ]
+              },
+              "text": {
+                "type": "string"
+              },
+              "issue_ids": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string"
+                }
+              },
+              "claim_uids": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "$ref": "#/$defs/sha256"
+                }
+              }
+            }
+          }
+        },
+        "author_questions_overflow": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "count",
+            "issue_ids",
+            "reason"
+          ],
+          "description": "Issues eligible for a question but beyond the 10-question limit. Nothing is dropped silently.",
+          "properties": {
+            "count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "issue_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "reason": {
+              "enum": [
+                "question_limit_reached",
+                "none"
+              ]
+            }
+          }
+        },
+        "editorial_recommendation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "category",
+            "rule_id",
+            "statement",
+            "justification_issue_ids",
+            "support_basis",
+            "per_item_verdict_confidence",
+            "note"
+          ],
+          "properties": {
+            "category": {
+              "enum": [
+                "CLARIFICATION_REQUESTED",
+                "ADDITIONAL_MATERIALS_REQUESTED",
+                "NOT_DETERMINABLE"
+              ],
+              "description": "Technical categories of this system. They are NOT equivalent to, and must never be mapped automatically to, journal decisions (Accept / Minor revision / Major revision / Reject)."
+            },
+            "rule_id": {
+              "enum": [
+                "REC-01",
+                "REC-02",
+                "REC-03"
+              ]
+            },
+            "statement": {
+              "$ref": "#/$defs/text_block"
+            },
+            "justification_issue_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "support_basis": {
+              "enum": [
+                "independent_evidence",
+                "internal_evidence_only",
+                "documented_absence",
+                "none"
+              ]
+            },
+            "per_item_verdict_confidence": {
+              "type": "array",
+              "description": "Confidence already computed by Phase 5/6 for each supporting item; never aggregated.",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "issue_id",
+                  "phase",
+                  "level"
+                ],
+                "properties": {
+                  "issue_id": {
+                    "type": "string"
+                  },
+                  "phase": {
+                    "enum": [
+                      "phase5",
+                      "phase6"
+                    ]
+                  },
+                  "level": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                }
+              }
+            },
+            "note": {
+              "$ref": "#/$defs/text_block"
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "category": {
+                    "const": "NOT_DETERMINABLE"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "rule_id": {
+                    "const": "REC-03"
+                  },
+                  "support_basis": {
+                    "const": "none"
+                  },
+                  "justification_issue_ids": {
+                    "maxItems": 0
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "category": {
+                    "const": "CLARIFICATION_REQUESTED"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "rule_id": {
+                    "const": "REC-01"
+                  },
+                  "justification_issue_ids": {
+                    "minItems": 1
+                  },
+                  "support_basis": {
+                    "enum": [
+                      "independent_evidence",
+                      "internal_evidence_only"
+                    ]
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "category": {
+                    "const": "ADDITIONAL_MATERIALS_REQUESTED"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "rule_id": {
+                    "const": "REC-02"
+                  },
+                  "justification_issue_ids": {
+                    "minItems": 1
+                  },
+                  "support_basis": {
+                    "enum": [
+                      "documented_absence",
+                      "internal_evidence_only",
+                      "independent_evidence"
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "all_claims": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "claim_ref",
+              "claim_uid",
+              "category",
+              "citation_id",
+              "phase5_verdict",
+              "verification_scope",
+              "phase6_status",
+              "phase6_status_label",
+              "highest_executed_scope",
+              "principal_number"
+            ],
+            "properties": {
+              "claim_ref": {
+                "type": "string"
+              },
+              "claim_uid": {
+                "$ref": "#/$defs/sha256"
+              },
+              "category": {
+                "type": "string"
+              },
+              "citation_id": {
+                "$ref": "#/$defs/citation_id"
+              },
+              "phase5_verdict": {
+                "$ref": "#/$defs/phase5_verdict"
+              },
+              "verification_scope": {
+                "type": "string"
+              },
+              "phase6_status": {
+                "$ref": "#/$defs/phase6_status"
+              },
+              "phase6_status_label": {
+                "$ref": "#/$defs/phase6_status_label"
+              },
+              "highest_executed_scope": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "principal_number": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          }
+        },
+        "citations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/citation"
+          }
+        },
+        "limitations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/text_block"
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "citation_id": {
+      "type": "string",
+      "pattern": "^Q-\\d{4}$"
+    },
+    "phase5_verdict": {
+      "enum": [
+        "Verified",
+        "Contradicted",
+        "Cannot be assessed"
+      ]
+    },
+    "phase6_status": {
+      "enum": [
+        "REPRODUCED",
+        "NOT_REPRODUCED",
+        "PARTIALLY_REPRODUCED",
+        "NOT_ASSESSABLE",
+        "INVALID_INPUT",
+        "STALE_INPUT"
+      ]
+    },
+    "phase6_status_label": {
+      "description": "Fixed display labels (DOSSIER_SPEC R-03/R-04/R-06).",
+      "enum": [
+        "Reproduced",
+        "Not reproduced",
+        "Partially reproduced (scope-limited)",
+        "Not assessable (no executable scientific check)",
+        "Invalid input",
+        "Stale input"
+      ]
+    },
+    "status_counts": {
+      "type": "object",
+      "propertyNames": {
+        "enum": [
+          "REPRODUCED",
+          "NOT_REPRODUCED",
+          "PARTIALLY_REPRODUCED",
+          "NOT_ASSESSABLE",
+          "INVALID_INPUT",
+          "STALE_INPUT"
+        ]
+      },
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 0
+      }
+    },
+    "generator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "engine",
+        "modules"
+      ],
+      "properties": {
+        "engine": {
+          "type": "string"
+        },
+        "modules": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/sha256"
+          }
+        }
+      }
+    },
+    "paper_inputs": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "run_index",
+        "phase4",
+        "phase5",
+        "phase6",
+        "document_inventory_sha256",
+        "sources_csv_sha256"
+      ],
+      "properties": {
+        "run_index": {
+          "$ref": "#/$defs/artifact_ref"
+        },
+        "phase4": {
+          "$ref": "#/$defs/artifact_ref"
+        },
+        "phase5": {
+          "$ref": "#/$defs/artifact_ref"
+        },
+        "phase6": {
+          "$ref": "#/$defs/artifact_ref"
+        },
+        "document_inventory_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "sources_csv_sha256": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/sha256"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "artifact_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "content_hash"
+      ],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "content_hash": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
+    },
+    "file_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "format"
+      ],
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "format": {
+          "type": "string"
+        },
+        "sha256": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/sha256"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "size_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      }
+    },
+    "text_block": {
+      "description": "A sentence from a fixed template (template_id) or verbatim artifact text (source_field). Exactly one origin.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "text"
+      ],
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "template_id": {
+          "type": "string"
+        },
+        "source_field": {
+          "type": "string",
+          "description": "Artifact field path, e.g. phase5.results[claim_uid].reasoning_summary"
+        },
+        "citation_ids": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/citation_id"
+          }
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "template_id"
+          ]
+        },
+        {
+          "required": [
+            "source_field"
+          ]
+        }
+      ]
+    },
+    "issue": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "issue_id",
+        "group",
+        "source_phase",
+        "source_code",
+        "source_field",
+        "verbatim",
+        "claim_uids",
+        "affects_principal"
+      ],
+      "properties": {
+        "issue_id": {
+          "type": "string",
+          "pattern": "^(GAP|REP|NOTE)-\\d{3}$"
+        },
+        "group": {
+          "enum": [
+            "information_gap",
+            "reporting_problem",
+            "scope_or_pipeline_note"
+          ]
+        },
+        "source_phase": {
+          "enum": [
+            "phase4",
+            "phase5",
+            "phase6"
+          ],
+          "description": "phase6 is only valid for NOT_REPRODUCED reporting problems; Phase 6 NOT_ASSESSABLE checks go to unclassified_phase6_notes."
+        },
+        "source_code": {
+          "type": "string",
+          "description": "e.g. missing_underlying_data, Contradicted, NOT_REPRODUCED, NOT_ASSESSABLE, pdf_token_concatenation_artifact"
+        },
+        "source_field": {
+          "type": "string"
+        },
+        "verbatim": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Literal texts from the source field (e.g. unavailable_data entries, Phase 6 explanations)."
+        },
+        "dataset_or_check": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "claim_uids": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/sha256"
+          }
+        },
+        "affects_principal": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^C([1-9]|10)$"
+          }
+        }
+      }
+    },
+    "assessment_scope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "executed_scopes",
+        "highest_executed_scope",
+        "not_assessable_scopes",
+        "original_analysis_reproduced",
+        "provenance_checks",
+        "notice"
+      ],
+      "properties": {
+        "executed_scopes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "highest_executed_scope": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "not_assessable_scopes": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "original_analysis_reproduced": {
+          "type": "boolean"
+        },
+        "provenance_checks": {},
+        "notice": {
+          "type": "string"
+        }
+      }
+    },
+    "check_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "check_id",
+        "category",
+        "dimension",
+        "status",
+        "description"
+      ],
+      "properties": {
+        "check_id": {
+          "type": "string"
+        },
+        "category": {
+          "type": "string"
+        },
+        "dimension": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/phase6_status"
+        },
+        "description": {
+          "type": "string"
+        },
+        "explanation": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reported": {},
+        "reproduced": {},
+        "limitations": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "claim_assessment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "number",
+        "claim_uid",
+        "verification",
+        "reproducibility",
+        "limitations"
+      ],
+      "properties": {
+        "number": {
+          "type": "string",
+          "pattern": "^C([1-9]|10)$"
+        },
+        "claim_uid": {
+          "$ref": "#/$defs/sha256"
+        },
+        "verification": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "verdict",
+            "verification_scope",
+            "evidence_strength",
+            "independence",
+            "verdict_confidence_level",
+            "reasoning_summary",
+            "evidence_citation_ids"
+          ],
+          "properties": {
+            "verdict": {
+              "$ref": "#/$defs/phase5_verdict"
+            },
+            "verification_scope": {
+              "type": "string"
+            },
+            "evidence_strength": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "independence": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "verdict_confidence_level": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "description": "Phase 5 confidence in its verdict, not in the claim."
+            },
+            "reasoning_summary": {
+              "$ref": "#/$defs/text_block"
+            },
+            "evidence_citation_ids": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/citation_id"
+              }
+            }
+          }
+        },
+        "reproducibility": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "status_label",
+            "assessment_scope",
+            "dimensions",
+            "scientific_checks",
+            "provenance_checks"
+          ],
+          "properties": {
+            "status": {
+              "$ref": "#/$defs/phase6_status"
+            },
+            "status_label": {
+              "$ref": "#/$defs/phase6_status_label"
+            },
+            "assessment_scope": {
+              "$ref": "#/$defs/assessment_scope"
+            },
+            "dimensions": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "dimension",
+                  "status",
+                  "display_label",
+                  "checks_performed",
+                  "checks_passed",
+                  "explanation"
+                ],
+                "properties": {
+                  "dimension": {
+                    "enum": [
+                      "computational",
+                      "statistical",
+                      "data",
+                      "methodological"
+                    ]
+                  },
+                  "status": {
+                    "$ref": "#/$defs/phase6_status"
+                  },
+                  "display_label": {
+                    "type": "string",
+                    "description": "e.g. 'Transcription verified' for transcription-only dimensions inside NOT_ASSESSABLE claims (R-06)."
+                  },
+                  "checks_performed": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "checks_passed": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "explanation": {
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            "scientific_checks": {
+              "type": "array",
+              "items": {
+                "allOf": [
+                  {
+                    "$ref": "#/$defs/check_ref"
+                  },
+                  {
+                    "properties": {
+                      "category": {
+                        "not": {
+                          "const": "provenance"
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            "provenance_checks": {
+              "type": "array",
+              "items": {
+                "allOf": [
+                  {
+                    "$ref": "#/$defs/check_ref"
+                  },
+                  {
+                    "properties": {
+                      "category": {
+                        "const": "provenance"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "status": {
+                    "const": "PARTIALLY_REPRODUCED"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "status_label": {
+                    "const": "Partially reproduced (scope-limited)"
+                  },
+                  "assessment_scope": {
+                    "properties": {
+                      "original_analysis_reproduced": {
+                        "const": false
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "status": {
+                    "const": "NOT_ASSESSABLE"
+                  }
+                }
+              },
+              "then": {
+                "properties": {
+                  "status_label": {
+                    "const": "Not assessable (no executable scientific check)"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "limitations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/text_block"
+          }
+        }
+      }
+    },
+    "citation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "citation_id",
+        "kind",
+        "source_file",
+        "source_sha256",
+        "quote",
+        "verification"
+      ],
+      "properties": {
+        "citation_id": {
+          "$ref": "#/$defs/citation_id"
+        },
+        "kind": {
+          "enum": [
+            "pdf_text",
+            "tabular_row",
+            "file"
+          ]
+        },
+        "source_file": {
+          "type": "string"
+        },
+        "source_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "page": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "char_start": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "char_end": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "line_start": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "line_end": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "line_basis": {
+          "enum": [
+            "pdf_extracted_page_text",
+            "file_line",
+            null
+          ]
+        },
+        "worksheet": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rows": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "section": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "table_or_figure_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "quote": {
+          "type": "string"
+        },
+        "verification": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "status",
+            "method"
+          ],
+          "properties": {
+            "status": {
+              "enum": [
+                "verified_exact",
+                "verified_normalized",
+                "verified_file_level"
+              ]
+            },
+            "method": {
+              "enum": [
+                "VAL-02",
+                "VAL-04",
+                "VAL-05",
+                "VAL-01"
+              ]
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "pdf_text"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "page",
+              "char_start",
+              "char_end",
+              "line_start",
+              "line_end"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "tabular_row"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "rows"
+            ]
+          }
+        }
+      ]
+    },
+    "phase6_note": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "note_id",
+        "check_id",
+        "category",
+        "dimension",
+        "status",
+        "verbatim_explanation",
+        "claim_uids",
+        "classification"
+      ],
+      "properties": {
+        "note_id": {
+          "type": "string",
+          "pattern": "^P6N-\\d{3}$"
+        },
+        "check_id": {
+          "type": "string"
+        },
+        "category": {
+          "type": "string",
+          "not": {
+            "const": "provenance"
+          }
+        },
+        "dimension": {
+          "type": "string"
+        },
+        "status": {
+          "const": "NOT_ASSESSABLE"
+        },
+        "verbatim_explanation": {
+          "type": "string"
+        },
+        "claim_uids": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/sha256"
+          }
+        },
+        "classification": {
+          "const": "unclassified"
+        }
+      }
+    }
+  }
+}
