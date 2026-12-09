@@ -624,18 +624,37 @@ function onPdfNavigate(e) {
   if (!target || !main.contains(target)) return;
   const page = target.dataset.page ? Number(target.dataset.page) : null;
   if (!showPdf(target.dataset.pdfUrl, page)) return;
+  if (target.dataset.pageOor) {
+    // The recorded page exceeds the document's verified page count: open the document, never a guessed page.
+    const pageLabel = document.getElementById("pdf-page");
+    if (pageLabel) pageLabel.textContent = t("rv.pageOutOfRange", { n: target.dataset.pageOor, m: target.dataset.pageCount });
+  }
   main.querySelectorAll(".rv-claim.selected").forEach((el) => el.classList.remove("selected"));
   target.closest(".rv-claim")?.classList.add("selected");
   const panelEl = document.getElementById("pdf-panel");
   if (panelEl && window.matchMedia("(max-width: 1100px)").matches) panelEl.scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
-const gotoButton = (pdf, text) => (pdf ? `<button type="button" class="btn ghost sm goto" data-pdf-url="${esc(pdf.url)}"${pdf.page ? ` data-page="${pdf.page}"` : ""}>${esc(text || (pdf.page ? t("rv.gotoPage", { n: pdf.page }) : t("rv.openDoc")))}</button>` : "");
+// Navigation attributes: a page outside the verified page count is never used as a jump target.
+const outOfRange = (pdf) => pdf && pdf.page && pdf.page_in_range === false;
+const navAttrs = (pdf) => (pdf
+  ? ` data-pdf-url="${esc(pdf.url)}"${outOfRange(pdf)
+    ? ` data-page-oor="${pdf.page}" data-page-count="${esc(pdf.page_count)}"`
+    : pdf.page ? ` data-page="${pdf.page}"` : ""}`
+  : "");
+const gotoButton = (pdf, text) => {
+  if (!pdf) return "";
+  const caption = text || (outOfRange(pdf) ? t("rv.pageOutOfRangeBtn", { n: pdf.page })
+    : pdf.page ? t("rv.gotoPage", { n: pdf.page }) : t("rv.openDoc"));
+  return `<button type="button" class="btn ghost sm goto${outOfRange(pdf) ? " oor" : ""}"${navAttrs(pdf)}>${esc(caption)}</button>`;
+};
 
+const naText = () => `<span class="faint">${esc(t("rv.na"))}</span>`;
+const orNa = (v, show = fmt) => (v == null ? naText() : show(v));
 const metricsCell = (m) => {
-  if (!m || m.status === "not_pdf") return { pages: "—", chars: "—", note: "" };
-  if (m.status !== "ok") return { pages: "—", chars: "—", note: t(`rv.metrics.${m.status}`) };
-  return { pages: fmt(m.page_count), chars: fmt(m.total_extracted_chars), note: "" };
+  if (!m || m.status === "not_pdf") { const x = `<span class="faint">${esc(t("rv.notApplicable"))}</span>`; return { pages: x, chars: x, note: "" }; }
+  if (m.status !== "ok") return { pages: naText(), chars: naText(), note: t(`rv.metrics.${m.status}`) };
+  return { pages: orNa(m.page_count), chars: orNa(m.total_extracted_chars), note: "" };
 };
 
 function reasonsText(obj) {
@@ -651,24 +670,26 @@ function diagnosticsPanel(d) {
     const pdfZero = !d.zero_claims && doc.claims_extracted === 0 && doc.read_metrics?.status !== "not_pdf";
     return `<article class="diag-doc">
       <header><span class="mono" title="${esc(doc.source_file)}">${esc(doc.file || basename(doc.source_file))}</span>
-        ${tag(label(doc.document_role))}${tag(`${t("rv.reader")}: ${doc.reader_status}`, doc.reader_status === "ok" ? "" : "t-warn")}
+        ${tag(label(doc.document_role))}${tag(`${t("rv.reader")}: ${doc.reader_status ?? t("rv.na")}`, doc.reader_status === "ok" ? "" : "t-warn")}
         ${gotoButton(doc.pdf, t("rv.view"))}</header>
       <dl class="diag-stats">
         <div><dt>${esc(t("rv.pages"))}</dt><dd>${m.pages}</dd></div>
         <div><dt>${esc(t("rv.chars"))}</dt><dd>${m.chars}</dd></div>
-        <div><dt>${esc(t("rv.claimsN"))}</dt><dd>${fmt(doc.claims_extracted)}</dd></div>
-        <div><dt>${esc(t("rv.rejected"))}</dt><dd>${doc.rejected_candidates == null ? esc(t("rv.notRecorded")) : fmt(doc.rejected_candidates)}</dd></div>
-        <div><dt>${esc(t("rv.unreliable"))}</dt><dd>${fmt(doc.unreliable_spans)}</dd></div>
+        <div><dt>${esc(t("rv.claimsN"))}</dt><dd>${orNa(doc.claims_extracted)}</dd></div>
+        <div><dt>${esc(t("rv.rejected"))}</dt><dd>${orNa(doc.rejected_candidates)}</dd></div>
+        <div><dt>${esc(t("rv.unreliable"))}</dt><dd>${orNa(doc.unreliable_spans)}</dd></div>
       </dl>
       ${m.note ? `<p class="faint small">${esc(m.note)}</p>` : ""}
-      <p class="small"><span class="faint">${esc(t("rv.sections"))}:</span> ${doc.detected_sections.length ? doc.detected_sections.map((s) => tag(label(s))).join(" ") : `<span class="faint">${esc(t("common.noneShort"))}</span>`}</p>
+      <p class="small"><span class="faint">${esc(t("rv.sections"))}:</span> ${doc.detected_sections == null ? naText() : doc.detected_sections.length ? doc.detected_sections.map((s) => tag(label(s))).join(" ") : `<span class="faint">${esc(t("common.noneShort"))}</span>`}</p>
       ${doc.rejected_reasons && Object.keys(doc.rejected_reasons).length ? `<p class="small"><span class="faint">${esc(t("rv.rejectedReasons"))}:</span> ${reasonsText(doc.rejected_reasons)}</p>` : ""}
       ${doc.unreliable_spans ? `<p class="small"><span class="faint">${esc(t("rv.unreliableReasons"))}:</span> ${reasonsText(doc.unreliable_reasons)}</p>` : ""}
-      ${doc.warnings.length ? `<details class="diag-warn"><summary>${esc(t("rv.warnings", { n: fmt(doc.warnings.length) }))}</summary><ul class="plain" ${ORIGINAL}>${doc.warnings.map((w) => `<li>${esc(w.length > 400 ? `${w.slice(0, 400)}…` : w)}</li>`).join("")}</ul></details>` : ""}
+      ${doc.warnings == null ? `<p class="small"><span class="faint">${esc(t("rv.warningsLabel"))}:</span> ${naText()}</p>` : ""}
+      ${doc.warnings?.length ? `<details class="diag-warn"><summary>${esc(t("rv.warnings", { n: fmt(doc.warnings.length) }))}</summary><ul class="plain" ${ORIGINAL}>${doc.warnings.map((w) => `<li>${esc(w.length > 400 ? `${w.slice(0, 400)}…` : w)}</li>`).join("")}</ul></details>` : ""}
       ${pdfZero ? zero : ""}
     </article>`;
   }).join("");
   return panel(t("rv.diag"), `${d.zero_claims ? zero : ""}
+    ${d.claims_count_complete === false ? uiNotice(t("rv.countIncomplete")) : ""}
     <p class="small muted">${esc(t("rv.diagIntro", { x: d.extractor || "—" }))}</p>
     <div class="diag-docs">${docs || emptyList()}</div>
     <p class="foot">${esc(t("rv.diagFoot"))}</p>`, { icon: icons.search, note: phaseNote(4), id: "diagnostics" });
@@ -713,7 +734,7 @@ function reviewCheck(c) {
 function reviewClaim(ctx, paperId, c) {
   const verified = c.verdict === "Verified";
   const rep = c.reproducibility || {};
-  const attrs = c.pdf ? ` data-pdf-url="${esc(c.pdf.url)}"${c.pdf.page ? ` data-page="${c.pdf.page}"` : ""} tabindex="0"` : "";
+  const attrs = c.pdf ? `${navAttrs(c.pdf)} tabindex="0"` : "";
   return `<article class="rv-claim${c.pdf ? " has-pdf" : ""}"${attrs} id="rv-${esc(c.claim_ref)}">
     <header>${verdictChip(c.verdict, { size: "sm" })}<span class="mono">${esc(c.claim_ref)}</span>${tag(label(c.category))}
       <a class="small" href="${ctx.hash}/claims/${enc(paperId)}/${enc(c.claim_ref)}">${esc(t("rv.fullRecord"))}</a></header>
@@ -721,6 +742,7 @@ function reviewClaim(ctx, paperId, c) {
     <p class="small rv-ref"><span class="faint">${esc(t("rv.reference"))}:</span> ${locationText(c.location)} ${gotoButton(c.pdf)}</p>
     <div class="rv-scope${verified ? " verified" : ""}"><b>${esc(t("rv.scopeLabel"))}:</b> ${esc(label(c.scope))}
       <p class="small">${esc(scopeText(c))}</p>
+      ${verified && c.scope_status === "missing" ? `<p class="small rv-not-full">${icons.alert}<span>${esc(t("rv.scopeMissingVerified"))}</span></p>` : ""}
       ${verified ? `<p class="small rv-not-full">${icons.alert}<span>${esc(t("rv.notFull"))}</span></p>` : ""}</div>
     ${c.reasoning ? `<p class="reasoning small"><span class="faint">${esc(t("rv.reasoning"))}:</span> <span ${ORIGINAL}>${esc(c.reasoning)}</span></p>` : ""}
     ${c.assessment_gap_reason ? `<p class="small"><span class="faint">${esc(t("claim.gap"))}:</span> ${esc(label(c.assessment_gap_reason))}</p>` : ""}
@@ -730,6 +752,7 @@ function reviewClaim(ctx, paperId, c) {
     ${c.limitations.length || c.unavailable_data.length ? `<details><summary>${esc(t("rv.limits"))}</summary>${list([...c.limitations, ...c.unavailable_data])}</details>` : ""}
     <p class="small rv-p6"><span class="faint">${esc(t("rv.p6"))}:</span> ${rep.status ? statusChip(rep.status, { size: "sm" }) : "—"}
       ${rep.notice ? `<span class="faint" ${ORIGINAL}>${esc(rep.notice)}</span>` : ""}</p>
+    ${rep.status === "PARTIALLY_REPRODUCED" ? `<p class="small rv-not-full">${icons.alert}<span>${esc(t("rv.partialNote"))}</span></p>` : ""}
   </article>`;
 }
 

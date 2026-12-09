@@ -86,8 +86,9 @@ def _serve(repo, **kw):
 SYN_PID = "01_Synth_2020_Review"
 
 
-def _claim(ref, verdict, scope, *, source, page, gap=None, evidence=(), checks=(), status="NOT_ASSESSABLE"):
-    loc = {"paper_id": SYN_PID, "source_file": source, "source_sha256": "ab" * 32, "page_number": page,
+def _claim(ref, verdict, scope, *, source, page, gap=None, evidence=(), checks=(), status="NOT_ASSESSABLE",
+           sha="ab" * 32):
+    loc = {"paper_id": SYN_PID, "source_file": source, "source_sha256": sha, "page_number": page,
            "section": "results", "raw_section_heading": "Results", "table_or_figure_id": "Table 2" if page else None,
            "row_number": None if page else 2, "row_range": None, "worksheet_name": None,
            "char_start": 10 if page else None, "char_end": 60 if page else None,
@@ -108,7 +109,7 @@ def _claim(ref, verdict, scope, *, source, page, gap=None, evidence=(), checks=(
     return ref, {"summary": summary, "detail": detail}
 
 
-def _synthetic_repo(pdf_rel="paper.pdf"):
+def _synthetic_repo(pdf_rel="paper.pdf", sha="ab" * 32, extra=()):
     pdf_src = f"{DEFAULT_PAPERS_REL_DIR.as_posix()}/{SYN_PID}/{pdf_rel}"
     csv_src = f"{DEFAULT_PAPERS_REL_DIR.as_posix()}/{SYN_PID}/data/t.csv"
     ev_pdf = {"source_file": pdf_src, "page_number": 2, "table_or_figure_id": "Table 2", "row_numbers": [],
@@ -122,7 +123,8 @@ def _synthetic_repo(pdf_rel="paper.pdf"):
                evidence=[ev_pdf], checks=[check_bad]),
         _claim("CLM-0003", "Cannot be assessed", "unverified", source=csv_src, page=None,
                gap="missing_underlying_data"),
-        _claim("CLM-0004", "Verified", "some_future_scope", source=pdf_src, page=3, checks=[check_ok]),
+        _claim("CLM-0004", "Verified", "some_future_scope", source=pdf_src, page=3, checks=[check_ok], sha=sha),
+        *[_claim(*a, source=pdf_src, sha=sha, **k) for a, k in extra],
     ])
     views = {"paper": {"paper_id": SYN_PID, "title": "Synthetic review", "artifacts": {}},
              "documents": [{"relative_path": pdf_src, "file_format": "PDF", "document_role": "main_document"},
@@ -140,7 +142,12 @@ def synth(tmp_path):
     (paper_dir / "data" / "t.csv").write_bytes(b"a,b\n1,2\n")
     (paper_dir / "secret.pdf").write_bytes(b"%PDF-1.4 not listed\n")  # a real PDF that is not authorized
     (tmp_path / ".env").write_bytes(b"SECRET=1\n")
-    repo = _synthetic_repo()
+    sha = hashlib.sha256((paper_dir / "paper.pdf").read_bytes()).hexdigest()
+    repo = _synthetic_repo(sha=sha, extra=[
+        (("CLM-0005", "Verified", None), {"page": 7}),                       # out of range, no scope
+        (("CLM-0006", "Cannot be assessed", "unverified"), {"page": 3, "gap": "missing_underlying_data",
+                                                            "status": "PARTIALLY_REPRODUCED"}),
+    ])
     srv = _serve(repo, corpus_root=tmp_path, analyses=None, deliverables_dir=None)
     yield srv, repo, tmp_path
     srv.shutdown()
@@ -227,7 +234,7 @@ def test_review_groups_all_three_verdicts_with_scope(synth):
     srv, _, _ = synth
     status, _, r = _req(srv, f"/api/review/{SYN_PID}")
     assert status == 200
-    assert r["counts"] == {"Verified": 2, "Contradicted": 1, "Cannot be assessed": 1, "other": 0}
+    assert r["counts"] == {"Verified": 3, "Contradicted": 1, "Cannot be assessed": 2, "other": 0}
     by_ref = {c["claim_ref"]: c for g in r["groups"].values() for c in g}
     assert [c["claim_ref"] for c in r["groups"]["Contradicted"]] == ["CLM-0002"]
     v = by_ref["CLM-0001"]
@@ -242,8 +249,11 @@ def test_review_groups_all_three_verdicts_with_scope(synth):
     assert n["scope"] == "unverified" and n["assessment_gap_reason"] == "missing_underlying_data"
     unknown = by_ref["CLM-0004"]
     assert unknown["scope"] == "some_future_scope" and unknown["scope_description"] is None  # shown raw, never relabelled
-    # Every Verified claim carries an explicit scope; none is silently "unverified".
-    assert all(x["scope"] and x["scope"] != "unverified" for x in r["groups"]["Verified"])
+    # Every Verified claim exposes its scope status; a missing scope is flagged, never hidden or relabelled.
+    status = {x["claim_ref"]: x["scope_status"] for x in r["groups"]["Verified"]}
+    assert status == {"CLM-0001": "described", "CLM-0004": "unknown", "CLM-0005": "missing"}
+    assert by_ref["CLM-0005"]["scope"] is None and by_ref["CLM-0005"]["scope_description"] is None
+    assert by_ref["CLM-0006"]["reproducibility"]["status"] == "PARTIALLY_REPRODUCED"
     assert "not a full scientific reproduction" in r["notice"]
 
 
@@ -251,11 +261,12 @@ def test_claim_page_navigation_targets_authorized_pdf_page(synth):
     srv, _, _ = synth
     r = _req(srv, f"/api/review/{SYN_PID}")[2]
     by_ref = {c["claim_ref"]: c for g in r["groups"].values() for c in g}
-    assert by_ref["CLM-0001"]["pdf"] == {"url": f"/api/pdf/{SYN_PID}/paper.pdf", "file": "paper.pdf", "page": 2}
+    assert by_ref["CLM-0001"]["pdf"]["url"] == f"/api/pdf/{SYN_PID}/paper.pdf"
+    assert by_ref["CLM-0001"]["pdf"]["page"] == 2 and by_ref["CLM-0001"]["pdf"]["file"] == "paper.pdf"
     assert by_ref["CLM-0002"]["pdf"]["page"] == 1
     assert by_ref["CLM-0003"]["pdf"] is None  # a CSV row has no PDF page: no invented link
     assert by_ref["CLM-0001"]["evidence"][0]["pdf"]["page"] == 2
-    assert r["pdfs"] == [{"file": "paper.pdf", "url": f"/api/pdf/{SYN_PID}/paper.pdf"}]
+    assert r["pdfs"] == [{"file": "paper.pdf", "url": f"/api/pdf/{SYN_PID}/paper.pdf", "page_count": 3}]
     # The navigation target is itself servable.
     assert _req(srv, by_ref["CLM-0001"]["pdf"]["url"])[0] == 200
 
@@ -465,3 +476,86 @@ def test_zero_claims_notice_text_is_exact():
     assert re.search(r'"rv\.zeroClaims": "' + re.escape(ZERO_ES) + r'\.?"', es)
     for scope in SCOPE_DESCRIPTIONS:
         assert i18n.count(f'"rv.scope.{scope}"') == 2  # en + es
+
+
+def test_out_of_range_page_is_flagged_and_reference_kept(synth):
+    srv, _, _ = synth
+    r = _req(srv, f"/api/review/{SYN_PID}")[2]
+    by_ref = {c["claim_ref"]: c for g in r["groups"].values() for c in g}
+    oor = by_ref["CLM-0005"]
+    assert oor["location"]["page_number"] == 7                       # recorded reference preserved
+    assert oor["pdf"]["page"] == 7 and oor["pdf"]["page_count"] == 3 and oor["pdf"]["page_in_range"] is False
+    assert by_ref["CLM-0004"]["pdf"]["page_in_range"] is True and by_ref["CLM-0006"]["pdf"]["page_in_range"] is True
+
+
+def test_page_range_unknown_when_hash_does_not_match(tmp_path):
+    paper_dir = tmp_path / DEFAULT_PAPERS_REL_DIR / SYN_PID
+    write_pdf(paper_dir / "paper.pdf", [["only page"]])
+    repo = _synthetic_repo()  # recorded SHA-256 does not match the file on disk
+    r = review_payload(repo, SYN_PID, pdf_base="/api/pdf", pdf_files=["paper.pdf"], project_root=tmp_path)
+    claim = r["groups"]["Verified"][0]
+    assert claim["pdf"]["page"] == 2 and claim["pdf"]["page_count"] is None and claim["pdf"]["page_in_range"] is None
+    assert r["pdfs"][0]["page_count"] == 1  # the file's own page count, never applied to another version
+
+
+def test_evidence_and_references_are_preserved_verbatim(synth):
+    srv, repo, _ = synth
+    r = _req(srv, f"/api/review/{SYN_PID}")[2]
+    for c in (c for g in r["groups"].values() for c in g):
+        detail = repo.get_claim(SYN_PID, c["claim_ref"])
+        loc = detail["provenance_location"]
+        assert {k: c["location"][k] for k in c["location"]} == {k: loc.get(k) for k in c["location"]}
+        assert len(c["evidence"]) == len(detail["verification"]["evidence"])
+        for got, src in zip(c["evidence"], detail["verification"]["evidence"]):
+            assert all(got[k] == src.get(k) for k in got if k != "pdf")
+        assert c["reasoning"] == detail["verification"]["reasoning_summary"]
+
+
+def test_diagnostics_report_missing_fields_as_not_available(tmp_path, monkeypatch):
+    import src.review_service as rs
+    paper_dir = tmp_path / DEFAULT_PAPERS_REL_DIR / SYN_PID
+    write_pdf(paper_dir / "paper.pdf", [["a"], ["b"]])
+    sha = hashlib.sha256((paper_dir / "paper.pdf").read_bytes()).hexdigest()
+    src_pdf = f"{DEFAULT_PAPERS_REL_DIR.as_posix()}/{SYN_PID}/paper.pdf"
+    artifact = {"content_hash": "x", "generator": {"backend": "heuristic_v1"}, "payload": {"documents": [
+        {"source_file": src_pdf, "source_sha256": sha, "document_role": "main_document"},          # fields absent
+        {"source_file": src_pdf, "source_sha256": sha, "reader_status": "ok", "claims": [],
+         "detected_sections": [], "rejected_candidates": [], "unreliable_spans": [], "warnings": []},
+    ]}}
+    monkeypatch.setattr(rs, "load_artifact", lambda *a, **k: artifact)
+    repo = _synthetic_repo()
+    repo.papers[SYN_PID]["paper"]["artifacts"] = {"phase4": {"path": "outputs/x.json"}}
+    d = rs.extraction_diagnostics(tmp_path, repo, SYN_PID, pdf_base="/api/pdf", pdf_files=["paper.pdf"])
+    missing, present = d["documents"]
+    for key in ("reader_status", "detected_sections", "claims_extracted", "rejected_candidates",
+                "rejected_reasons", "unreliable_spans", "unreliable_reasons", "warnings"):
+        assert missing[key] is None, key                      # not available, never replaced by 0 / []
+    assert present["claims_extracted"] == 0 and present["rejected_candidates"] == 0 and present["warnings"] == []
+    assert d["total_claims"] is None and d["claims_count_complete"] is False and d["zero_claims"] is False
+    assert missing["read_metrics"]["status"] == "ok" and missing["read_metrics"]["page_count"] == 2
+
+
+def test_diagnostics_pdf_read_failure_is_reported_not_guessed(tmp_path, monkeypatch):
+    import src.review_service as rs
+    paper_dir = tmp_path / DEFAULT_PAPERS_REL_DIR / SYN_PID
+    (paper_dir).mkdir(parents=True)
+    (paper_dir / "paper.pdf").write_bytes(b"%PDF-1.4 broken")
+    sha = hashlib.sha256(b"%PDF-1.4 broken").hexdigest()
+    doc = {"source_file": f"{DEFAULT_PAPERS_REL_DIR.as_posix()}/{SYN_PID}/paper.pdf", "source_sha256": sha}
+
+    def boom(path):
+        raise RuntimeError("cannot parse")
+    m = rs._read_metrics(tmp_path, SYN_PID, doc, boom)
+    assert m == {"status": "read_failed", "error": "RuntimeError"}
+    gone = rs._read_metrics(tmp_path, SYN_PID, {**doc, "source_file": doc["source_file"].replace("paper", "nope")}, boom)
+    assert gone == {"status": "file_missing"}
+
+
+def test_frontend_handles_out_of_range_and_unavailable_data():
+    app = (FRONTEND_DIR / "app.js").read_text(encoding="utf-8")
+    for needle in ("page_in_range === false", "data-page-oor", "rv.pageOutOfRange", "rv.na", "rv.notApplicable",
+                   "rv.scopeMissingVerified", "rv.partialNote", "rv.countIncomplete"):
+        assert needle in app, needle
+    i18n = (FRONTEND_DIR / "i18n.js").read_text(encoding="utf-8")
+    for key in ("rv.pageOutOfRange", "rv.na", "rv.scopeMissingVerified", "rv.partialNote"):
+        assert i18n.count(f'"{key}"') == 2, key

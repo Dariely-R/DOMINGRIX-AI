@@ -84,7 +84,7 @@ def _segments(raw_path: str) -> list[str]:
 
 def _review_route(repo: Any, root: Path, kind: str, paper_id: str, pdf_base: str, pdf_files: list[str]):
     if kind == "review":
-        body = review_payload(repo, paper_id, pdf_base=pdf_base, pdf_files=pdf_files)
+        body = review_payload(repo, paper_id, pdf_base=pdf_base, pdf_files=pdf_files, project_root=root)
     else:
         body = extraction_diagnostics(root, repo, paper_id, pdf_base=pdf_base, pdf_files=pdf_files)
     return (200, body) if body is not None else _err(404, f"Unknown paper {paper_id!r}.")

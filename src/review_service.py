@@ -124,12 +124,20 @@ def _paper_rel(source_file: str | None, paper_id: str) -> str | None:
     return None
 
 
-def _pdf_link(source_file: str | None, page: Any, paper_id: str, pdf_files: set[str], pdf_base: str):
+def _pdf_link(source_file: str | None, page: Any, paper_id: str, pdf_files: set[str], pdf_base: str,
+              page_counts: Mapping[str, tuple[str, int]] | None = None, source_sha256: str | None = None):
+    """Link to an authorized PDF page. The recorded page is kept as-is; ``page_in_range`` is
+    ``False`` when it exceeds the page count of the *same* file version (the reference's
+    SHA-256 must equal the file on disk) and ``None`` when that cannot be established."""
     rel = _paper_rel(source_file, paper_id)
     if rel is None or rel not in pdf_files:
         return None
-    page_n = page if isinstance(page, int) and page >= 1 else None
-    return {"url": pdf_url(pdf_base, paper_id, rel), "file": rel, "page": page_n}
+    page_n = page if isinstance(page, int) and not isinstance(page, bool) and page >= 1 else None
+    file_sha, file_count = (page_counts or {}).get(rel, (None, None))
+    count = file_count if source_sha256 and file_sha and source_sha256 == file_sha else None
+    in_range = None if page_n is None or not isinstance(count, int) else page_n <= count
+    return {"url": pdf_url(pdf_base, paper_id, rel), "file": rel, "page": page_n,
+            "page_count": count if isinstance(count, int) else None, "page_in_range": in_range}
 
 
 # ---------------------------------------------------------------------------
@@ -210,28 +218,33 @@ def extraction_diagnostics(project_root: Path, repo: Any, paper_id: str, *, pdf_
     reader = reader or _default_reader
     documents = []
     for doc in (art.get("payload") or {}).get("documents") or []:
-        claims = doc.get("claims") or []
+        # A field absent from the artifact is reported as None ("not available"), never as 0 / [].
+        claims = doc.get("claims")
         rejected = doc.get("rejected_candidates")
-        spans = doc.get("unreliable_spans") or []
+        spans = doc.get("unreliable_spans")
+        sections = doc.get("detected_sections")
+        warnings = doc.get("warnings")
         source = doc.get("source_file")
         documents.append({
             "source_file": source,
             "file": _paper_rel(source, paper_id),
             "document_role": doc.get("document_role"),
             "reader_status": doc.get("reader_status"),
-            "detected_sections": list(doc.get("detected_sections") or []),
-            "claims_extracted": len(claims),
-            "rejected_candidates": None if rejected is None else len(rejected),
-            "rejected_reasons": None if rejected is None else dict(Counter(
-                str(r.get("reason") or "unspecified") for r in rejected if isinstance(r, Mapping))),
-            "unreliable_spans": len(spans),
-            "unreliable_reasons": dict(Counter(str(s.get("reason") or "unspecified") for s in spans
-                                               if isinstance(s, Mapping))),
-            "warnings": [str(w) for w in doc.get("warnings") or []],
+            "detected_sections": list(sections) if isinstance(sections, list) else None,
+            "claims_extracted": len(claims) if isinstance(claims, list) else None,
+            "rejected_candidates": len(rejected) if isinstance(rejected, list) else None,
+            "rejected_reasons": dict(Counter(str(r.get("reason") or "unspecified") for r in rejected
+                                             if isinstance(r, Mapping))) if isinstance(rejected, list) else None,
+            "unreliable_spans": len(spans) if isinstance(spans, list) else None,
+            "unreliable_reasons": dict(Counter(str(x.get("reason") or "unspecified") for x in spans
+                                               if isinstance(x, Mapping))) if isinstance(spans, list) else None,
+            "warnings": [str(w) for w in warnings] if isinstance(warnings, list) else None,
             "read_metrics": _read_metrics(project_root, paper_id, doc, reader),
             "pdf": _pdf_link(source, None, paper_id, allowed, pdf_base),
         })
-    total = sum(d["claims_extracted"] for d in documents)
+    known = [d["claims_extracted"] for d in documents if d["claims_extracted"] is not None]
+    complete = len(known) == len(documents)
+    total = sum(known) if complete else None
     return {
         "paper_id": paper_id,
         "available": True,
@@ -239,7 +252,8 @@ def extraction_diagnostics(project_root: Path, repo: Any, paper_id: str, *, pdf_
         "phase4_artifact": p4_rel,
         "phase4_content_hash": art.get("content_hash"),
         "total_claims": total,
-        "zero_claims": total == 0,
+        "claims_count_complete": complete,
+        "zero_claims": complete and total == 0,
         "documents": documents,
     }
 
@@ -261,7 +275,15 @@ def _pick(item: Mapping[str, Any], keys: Iterable[str]) -> dict[str, Any]:
     return {k: item.get(k) for k in keys}
 
 
-def review_claim(detail: Mapping[str, Any], paper_id: str, pdf_files: set[str], pdf_base: str) -> dict[str, Any]:
+def scope_status(scope: Any) -> str:
+    """``described`` (known scope), ``unknown`` (recorded but not in the catalogue) or ``missing``."""
+    if not scope:
+        return "missing"
+    return "described" if scope in SCOPE_DESCRIPTIONS else "unknown"
+
+
+def review_claim(detail: Mapping[str, Any], paper_id: str, pdf_files: set[str], pdf_base: str,
+                 page_counts: Mapping[str, tuple[str, int]] | None = None) -> dict[str, Any]:
     v = detail.get("verification") or {}
     loc = detail.get("provenance_location") or {}
     rep = detail.get("reproducibility") or {}
@@ -269,7 +291,8 @@ def review_claim(detail: Mapping[str, Any], paper_id: str, pdf_files: set[str], 
     evidence = []
     for item in v.get("evidence") or []:
         ev = _pick(item, _EVIDENCE_KEYS)
-        ev["pdf"] = _pdf_link(item.get("source_file"), item.get("page_number"), paper_id, pdf_files, pdf_base)
+        ev["pdf"] = _pdf_link(item.get("source_file"), item.get("page_number"), paper_id, pdf_files, pdf_base,
+                              page_counts, item.get("source_sha256"))
         evidence.append(ev)
     source = loc.get("source_file") or detail.get("source_file")
     page = loc.get("page_number", detail.get("page_number"))
@@ -281,9 +304,11 @@ def review_claim(detail: Mapping[str, Any], paper_id: str, pdf_files: set[str], 
         "is_ambiguous": detail.get("is_ambiguous"),
         "uncertainty_reasons": list(detail.get("uncertainty_reasons") or []),
         "location": _pick({**loc, "source_file": source, "page_number": page}, _LOCATION_KEYS),
-        "pdf": _pdf_link(source, page, paper_id, pdf_files, pdf_base),
+        "pdf": _pdf_link(source, page, paper_id, pdf_files, pdf_base, page_counts,
+                         loc.get("source_sha256") if loc.get("source_file", source) == source else None),
         "verdict": v.get("verdict"),
         "scope": scope,
+        "scope_status": scope_status(scope),
         "scope_description": SCOPE_DESCRIPTIONS.get(scope),
         "evidence_strength": v.get("evidence_strength"),
         "independence": v.get("independence"),
@@ -299,24 +324,45 @@ def review_claim(detail: Mapping[str, Any], paper_id: str, pdf_files: set[str], 
     }
 
 
-def review_payload(repo: Any, paper_id: str, *, pdf_base: str, pdf_files: Iterable[str]) -> dict[str, Any] | None:
+def _page_counts(project_root: Path | None, paper_id: str, allowed: set[str],
+                 reader: Callable[[Path], Any] | None) -> dict[str, tuple[str, int]]:
+    """``{file: (sha256 on disk, page count)}`` for authorized PDFs that could be read (read-only)."""
+    if project_root is None:
+        return {}
+    paper_dir = (project_root / DEFAULT_PAPERS_REL_DIR / paper_id).resolve()
+    out: dict[str, tuple[str, int]] = {}
+    for rel in sorted(allowed):
+        path = (paper_dir / rel).resolve()
+        if not path.is_relative_to(paper_dir) or not path.is_file():
+            continue
+        sha = _sha256(path)
+        m = _read_metrics(project_root, paper_id, {"source_file": f"{PAPERS_REL}/{paper_id}/{rel}",
+                                                   "source_sha256": sha}, reader or _default_reader)
+        if m.get("status") == "ok" and isinstance(m.get("page_count"), int):
+            out[rel] = (sha, m["page_count"])
+    return out
+
+
+def review_payload(repo: Any, paper_id: str, *, pdf_base: str, pdf_files: Iterable[str],
+                   project_root: Path | None = None, reader: Callable[[Path], Any] | None = None
+                   ) -> dict[str, Any] | None:
     paper = repo.get_paper(paper_id)
     summaries = repo.list_claims(paper_id)
     if paper is None or summaries is None:
         return None
     allowed = set(pdf_files)
+    details = [d for d in (repo.get_claim(paper_id, s["claim_ref"]) for s in summaries) if d is not None]
+    page_counts = _page_counts(project_root, paper_id, allowed, reader)
     groups: dict[str, list[dict[str, Any]]] = {g: [] for g in VERDICT_GROUPS}
     other: list[dict[str, Any]] = []  # never hide an unexpected verdict
-    for s in summaries:
-        detail = repo.get_claim(paper_id, s["claim_ref"])
-        if detail is None:
-            continue
-        item = review_claim(detail, paper_id, allowed, pdf_base)
+    for detail in details:
+        item = review_claim(detail, paper_id, allowed, pdf_base, page_counts)
         (groups.get(item["verdict"]) if item["verdict"] in groups else other).append(item)
     return {
         "paper_id": paper_id,
         "title": paper.get("title"),
-        "pdfs": [{"file": f, "url": pdf_url(pdf_base, paper_id, f)} for f in sorted(allowed)],
+        "pdfs": [{"file": f, "url": pdf_url(pdf_base, paper_id, f), "page_count": (page_counts.get(f) or (None, None))[1]}
+                 for f in sorted(allowed)],
         "counts": {g: len(groups[g]) for g in VERDICT_GROUPS} | {"other": len(other)},
         "groups": groups,
         "other": other,
