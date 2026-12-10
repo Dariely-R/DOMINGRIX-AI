@@ -164,6 +164,43 @@ def test_missing_input_exits_with_code_2(tmp_path, capsys):
     assert "ERROR" in capsys.readouterr().err
 
 
+def test_a_single_pdf_file_is_reviewed_as_one_paper(tmp_path):
+    pdf = tmp_path / "in" / "Smith 2020.pdf"
+    pdf.parent.mkdir()
+    write_pdf(pdf, [PAGE1])
+    assert run_review.discover_papers(pdf) == ([pdf.resolve()], [])
+    assert run_review.main([str(pdf), "--runs-root", str(tmp_path / "runs"), "--output", str(tmp_path / "out")]) == 0
+    assert [p.name for p in (tmp_path / "out" / "dossiers").glob("*.dossier.md")] == ["Smith_2020.dossier.md"]
+    notes = tmp_path / "in" / "notes.txt"
+    notes.write_text("x", encoding="utf-8")
+    with pytest.raises(run_review.InputError):
+        run_review.discover_papers(notes)  # neither a folder nor a PDF
+
+
+def test_loose_pdfs_warn_by_default_and_split_on_request(tmp_path, capsys):
+    loose = tmp_path / "loose"
+    loose.mkdir()
+    for name in ("alpha.pdf", "beta.pdf", "beta_supplement.pdf"):
+        write_pdf(loose / name, [PAGE1])
+    assert [p.name for p in run_review.main_like_pdfs(loose)] == ["alpha.pdf", "beta.pdf"]  # supplement excluded
+    assert run_review.main([str(loose), "--runs-root", str(tmp_path / "r1")]) == 0
+    out = capsys.readouterr().out
+    assert "WARNING: 'loose' has 2 main PDFs" in out and "--split-pdfs" in out
+    assert run_review.main([str(loose), "--runs-root", str(tmp_path / "r2"), "--split-pdfs",
+                            "--output", str(tmp_path / "split")]) == 0
+    names = sorted(p.name for p in (tmp_path / "split" / "dossiers").glob("*.dossier.md"))
+    assert names == ["alpha.dossier.md", "beta.dossier.md", "beta_supplement.dossier.md"]
+    assert "WARNING" not in capsys.readouterr().out
+
+
+def test_relative_paths_are_resolved_from_the_working_folder(tmp_path, monkeypatch):
+    _paper(tmp_path / "coll" / "P1_2020")
+    monkeypatch.chdir(tmp_path)
+    assert run_review.main(["coll", "--runs-root", "runs", "--output", "out"]) == 0
+    assert (tmp_path / "out" / "dossiers" / "P1_2020.dossier.md").is_file()
+    assert any((tmp_path / "runs").iterdir())
+
+
 # ---------------------------------------------------------------------------
 # App start-up on a clean root and on a run produced by the single command
 # ---------------------------------------------------------------------------

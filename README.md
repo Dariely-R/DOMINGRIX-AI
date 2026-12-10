@@ -124,16 +124,20 @@ Todos los comandos siguientes se ejecutan desde la carpeta del repositorio con e
 ## 6. Ejecución con un solo comando
 
 ```powershell
-.\.venv\Scripts\python.exe -m src.run_review <carpeta>
+.\.venv\Scripts\python.exe -m src.run_review <carpeta o PDF>
 ```
 
-### Qué carpetas acepta
+### Qué acepta
 
-| Forma de la carpeta | Ejemplo |
+| Entrada | Ejemplo |
 |---|---|
 | Una **colección**: cada subcarpeta es un artículo | `AI_Robotix_Hackathon_Papers\` con `01_Meigs…\`, `02_Cohen…\`… |
-| Un **artículo suelto**: contiene directamente un PDF | `mi_articulo\paper.pdf` |
+| Un **artículo suelto**: una carpeta que contiene directamente su PDF | `mi_articulo\paper.pdf` (con `data\`, `supplements\`… si los hay) |
 | Una carpeta que **contiene** una colección | La carpeta donde se descomprimió el ZIP de la colección |
+| Un **PDF suelto** | `C:\articulos\smith2020.pdf` |
+| Una carpeta de **PDF sueltos, uno por artículo** | `C:\articulos\` con `smith.pdf`, `lee.pdf`… → añade `--split-pdfs` |
+
+Si una carpeta de artículo tiene varios PDF principales en su raíz, se revisan como **un solo** artículo y se muestra un aviso (`WARNING`) que lo indica. Si cada PDF es un artículo distinto, vuelve a ejecutar con `--split-pdfs`. Los PDF cuyo nombre indica suplemento o corrección (`supplement`, `appendix`, `correction`…) no cuentan como principales.
 
 Dentro de cada artículo, el sistema reconoce:
 - el PDF principal (cualquier nombre);
@@ -201,6 +205,7 @@ workspace/runs/<id_de_ejecución>/
 |---|---|
 | `--output <carpeta>` | Copia además los dossiers y el resumen a esa carpeta, que debe no existir o estar vacía. Nunca se sobrescribe nada |
 | `--runs-root <carpeta>` | Dónde se crean las ejecuciones (por defecto, `workspace/runs`) |
+| `--split-pdfs` | Revisa cada PDF de la raíz de la carpeta como un artículo distinto |
 
 Cada ejecución crea una carpeta nueva, así que repetir la revisión nunca choca con una anterior.
 
@@ -297,8 +302,8 @@ Detalles de versiones, tiempos y costes: [docs/RUN_DETAILS.md](docs/RUN_DETAILS.
 
 | Escenario | Resultado comprobado |
 |---|---|
-| Clon limpio, sin la colección ni resultados | **292 superadas, 44 omitidas, 0 fallidas** (≈ 35 s) |
-| Proyecto completo, con la colección y los resultados oficiales | **393 superadas, 0 omitidas, 0 fallidas** (≈ 3 min) |
+| Clon limpio, sin la colección ni resultados | **295 superadas, 44 omitidas, 0 fallidas** (≈ 35 s) |
+| Proyecto completo, con la colección y los resultados oficiales | **396 superadas, 0 omitidas, 0 fallidas** (≈ 2,5 min) |
 
 Las pruebas que necesitan la colección inicial o resultados ya generados **se omiten de forma explícita** cuando faltan, y el motivo aparece con `-rs`. Por ejemplo: «CORPUS: requires the hackathon starter papers in Data/AI_Robotix_Hackathon_Papers». Si la colección está presente pero incompleta, esas pruebas fallan en lugar de omitirse.
 

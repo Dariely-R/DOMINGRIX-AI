@@ -87,7 +87,7 @@ La etapa más costosa es la de los dossiers, porque cada cita se valida contra e
 |---|---|
 | Un artículo de 5 páginas sin datos (copia de Strittmatter 1993) | 1,0 a 1,6 s de procesamiento |
 | Análisis subido desde «Nuevo análisis» (1 PDF y 1 archivo de código) | 1,1 s y 2,6 s en dos ejecuciones |
-| Suite completa de pruebas, con el corpus presente | 393 superadas en 172,8 s |
+| Suite completa de pruebas, con el corpus presente | 396 superadas en 152,3 s |
 
 Máquina de referencia: Windows 11 (10.0.26300), procesador Intel64 Family 6 Model 140, 8 CPU lógicas. Son mediciones en una sola máquina y sin análisis estadístico: sirven como orden de magnitud.
 

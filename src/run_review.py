@@ -1,11 +1,16 @@
 """Single-command review of any folder of papers (DOMINGRIX AI).
 
-    python -m src.run_review <folder> [--output <dir>] [--runs-root <dir>]
+    python -m src.run_review <folder or PDF> [--output <dir>] [--runs-root <dir>] [--split-pdfs]
 
-``<folder>`` may be
+The input may be
   * a collection folder whose sub-folders are papers (like the starter collection),
-  * a single paper folder (it contains a PDF directly), or
-  * a folder with a single sub-folder that is one of the above (e.g. ``Data/``).
+  * a single paper folder (it contains a PDF directly),
+  * a folder with a single sub-folder that is one of the above (e.g. ``Data/``), or
+  * a single PDF file (reviewed as one paper).
+
+A paper folder with several main PDFs at its root is reviewed as ONE paper and a
+warning is printed; with ``--split-pdfs`` every PDF at the root of the input folder
+is reviewed as a separate paper (for a folder of loose PDFs, one per paper).
 
 The folder is never modified. Its files are copied into a fresh, isolated run
 (``workspace/runs/<run_id>/``) and the unchanged pipeline is executed there:
@@ -33,7 +38,9 @@ import time
 from typing import Any
 
 from src.analysis_jobs import paper_slug, run_existing_pipeline
-from src.document_inventory import DEFAULT_PAPERS_REL_DIR, DEFAULT_PROJECT_ROOT
+from src.document_inventory import (
+    CORRECTION_KEYWORDS, DEFAULT_PAPERS_REL_DIR, DEFAULT_PROJECT_ROOT, SUPPLEMENT_KEYWORDS,
+)
 
 RUNS_ROOT = DEFAULT_PROJECT_ROOT / "workspace" / "runs"
 SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]*$")
@@ -53,11 +60,30 @@ def _has_pdf(folder: Path, recursive: bool) -> bool:
     return any(p.is_file() and p.suffix.lower() == ".pdf" and not p.is_symlink() for p in folder.glob(pattern))
 
 
-def discover_papers(folder: Path) -> tuple[list[Path], list[Path]]:
-    """Returns (paper folders, collection-level files) for ``folder``."""
+def _root_pdfs(folder: Path) -> list[Path]:
+    return sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() == ".pdf" and _visible(p))
+
+
+def main_like_pdfs(folder: Path) -> list[Path]:
+    """Root PDFs the inventory will treat as main documents (no supplement/correction keyword)."""
+    keys = SUPPLEMENT_KEYWORDS + CORRECTION_KEYWORDS
+    return [p for p in _root_pdfs(folder) if not any(k in p.stem.lower() for k in keys)]
+
+
+def discover_papers(folder: Path, *, split_pdfs: bool = False) -> tuple[list[Path], list[Path]]:
+    """Returns (papers, collection-level files). A paper is a folder, or a single PDF file."""
     folder = folder.resolve()
+    if folder.is_file():
+        if folder.suffix.lower() == ".pdf":
+            return [folder], []  # a single PDF file is one paper
+        raise InputError(f"Not a folder or a PDF file: {folder}")
     if not folder.is_dir():
         raise InputError(f"Not a folder: {folder}")
+    if split_pdfs and _root_pdfs(folder):
+        subdirs = sorted(p for p in folder.iterdir() if p.is_dir() and _visible(p)
+                         and any(f.is_file() for f in p.rglob("*")))
+        others = sorted(p for p in folder.iterdir() if p.is_file() and _visible(p) and p.suffix.lower() != ".pdf")
+        return _root_pdfs(folder) + subdirs, others  # every root PDF is its own paper
     if _has_pdf(folder, recursive=False):
         return [folder], []  # a single paper folder
     subdirs = sorted(p for p in folder.iterdir() if p.is_dir() and _visible(p))
@@ -76,7 +102,8 @@ def assign_ids(papers: list[Path]) -> dict[Path, str]:
     out: dict[Path, str] = {}
     used: set[str] = set()
     for p in papers:
-        base = p.name if SAFE_ID.match(p.name) else paper_slug(p.name)
+        name = p.stem if p.is_file() else p.name
+        base = name if SAFE_ID.match(name) else paper_slug(name)
         if not SAFE_ID.match(base):
             base = f"paper_{base}".strip("_")
         pid, n = base, 1
@@ -102,8 +129,8 @@ def _copy_tree(src: Path, dst: Path) -> int:
     return count
 
 
-def prepare_run(folder: Path, runs_root: Path) -> tuple[Path, dict[str, Any]]:
-    papers, collection_files = discover_papers(folder)
+def prepare_run(folder: Path, runs_root: Path, *, split_pdfs: bool = False) -> tuple[Path, dict[str, Any]]:
+    papers, collection_files = discover_papers(folder, split_pdfs=split_pdfs)
     ids = assign_ids(papers)
     run_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}-{secrets.token_hex(3)}"
     run_root = (runs_root / run_id).resolve()
@@ -111,11 +138,18 @@ def prepare_run(folder: Path, runs_root: Path) -> tuple[Path, dict[str, Any]]:
     papers_dir.mkdir(parents=True)
     mapping = []
     for paper in papers:
-        n = _copy_tree(paper, papers_dir / ids[paper])
-        mapping.append({"source": str(paper), "paper_id": ids[paper], "files": n})
+        if paper.is_file():  # a single PDF becomes a paper folder holding just that file
+            (papers_dir / ids[paper]).mkdir()
+            shutil.copy2(paper, papers_dir / ids[paper] / paper.name)
+            n, several = 1, []
+        else:
+            n = _copy_tree(paper, papers_dir / ids[paper])
+            several = [p.name for p in main_like_pdfs(paper)]
+        mapping.append({"source": str(paper), "paper_id": ids[paper], "files": n,
+                        "main_pdfs": several if len(several) > 1 else []})
     for f in collection_files:  # e.g. sources.csv describing the datasets of the collection
         shutil.copy2(f, papers_dir / f.name)
-    manifest = {"run_id": run_id, "input": str(folder.resolve()), "papers": mapping,
+    manifest = {"run_id": run_id, "input": str(folder.resolve()), "papers": mapping, "split_pdfs": split_pdfs,
                 "extractor": "heuristic_v1 (default)", "code_executed": False}
     (run_root / "run_input.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
     return run_root, manifest
@@ -138,11 +172,15 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m src.run_review",
         description="Review every paper in a folder and write one dossier per paper plus a collection summary.")
-    parser.add_argument("folder", type=Path, help="Collection folder, single paper folder, or a folder containing one.")
+    parser.add_argument("folder", type=Path,
+                        help="Collection folder, single paper folder, a folder containing one, or a single PDF.")
     parser.add_argument("--output", type=Path, default=None,
                         help="Also copy the dossiers and collection summary to this new (or empty) folder.")
     parser.add_argument("--runs-root", type=Path, default=RUNS_ROOT,
                         help="Where isolated runs are created (default: workspace/runs).")
+    parser.add_argument("--split-pdfs", action="store_true",
+                        help="Review every PDF at the root of the input folder as a separate paper "
+                             "(for a folder of loose PDFs, one per paper).")
     args = parser.parse_args(argv)
 
     if args.output is not None and args.output.exists() and any(args.output.iterdir()):
@@ -150,14 +188,18 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     started = time.monotonic()
     try:
-        run_root, manifest = prepare_run(args.folder, args.runs_root)
+        run_root, manifest = prepare_run(args.folder, args.runs_root, split_pdfs=args.split_pdfs)
     except InputError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     print(f"DOMINGRIX AI run {manifest['run_id']}: {len(manifest['papers'])} paper(s) from {manifest['input']}")
     for m in manifest["papers"]:
-        renamed = "" if Path(m["source"]).name == m["paper_id"] else f"  (from folder '{Path(m['source']).name}')"
+        renamed = "" if Path(m["source"]).name == m["paper_id"] else f"  (from '{Path(m['source']).name}')"
         print(f"  - {m['paper_id']}: {m['files']} file(s){renamed}")
+    for m in manifest["papers"]:
+        if m["main_pdfs"]:
+            print(f"WARNING: '{m['paper_id']}' has {len(m['main_pdfs'])} main PDFs ({', '.join(m['main_pdfs'])}); "
+                  "they are reviewed as ONE paper. If each PDF is a different paper, run again with --split-pdfs.")
     print("Code files are copied but never executed.")
 
     try:
