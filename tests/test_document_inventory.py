@@ -17,6 +17,9 @@ from src.document_inventory import (
     run_inventory,
 )
 
+from src.document_inventory import DEFAULT_PAPERS_REL_DIR as _PAPERS_DIR_FOR_CORPUS  # noqa: E402
+from src.document_inventory import DEFAULT_PROJECT_ROOT as _PROJECT_ROOT_FOR_CORPUS  # noqa: E402
+
 EXPECTED_PAPER_IDS = [
     "01_Meigs_2008_Type_2_Diabetes",
     "02_Cohen_2018_CancerSEEK",
@@ -38,6 +41,11 @@ def _snapshot_directory(target_dir: Path) -> dict[str, tuple[int, int, str]]:
     return snapshot
 
 
+@unittest.skipUnless(
+    (_PROJECT_ROOT_FOR_CORPUS / _PAPERS_DIR_FOR_CORPUS).is_dir(),
+    "CORPUS: requires the hackathon starter papers in Data/AI_Robotix_Hackathon_Papers "
+    "(not distributed with the repository)",
+)
 class TestDocumentInventoryRealDataset(unittest.TestCase):
     """Verifica detección de los 5 artículos reales e inmutabilidad de los datos."""
 

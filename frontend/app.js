@@ -51,7 +51,9 @@ async function loadJobContext(jobId) {
   const job = await api(`/analyses/${enc(jobId)}`, { fresh: true });
   if (job.status !== "done") return jobContext(job, []);
   const papers = (await api(`/analyses/${enc(jobId)}/papers`)).papers;
-  return jobContext(job, papers);
+  // Show the title the user typed (with accents), not the ASCII folder id it was stored under.
+  const typed = Object.fromEntries((job.papers || []).map((p) => [p.paper_id, p.title]));
+  return jobContext(job, papers.map((p) => (typed[p.paper_id] ? { ...p, title: typed[p.paper_id] } : p)));
 }
 
 const rootCrumbs = (ctx) => (ctx.job
@@ -81,8 +83,9 @@ async function render() {
     if (!section || section === "dashboard") html = dashboardView();
     else if (section === "papers" && !id) html = papersView(OFFICIAL);
     else if (section === "papers") html = await paperView(OFFICIAL, id);
+    else if (section === "claims" && !id && !state.papers.length) html = noResultsView(t("nav.claims"));
     else if (section === "claims" && !id) {
-      location.replace(`#/claims/${enc(state.papers[0]?.paper_id || "")}`);
+      location.replace(`#/claims/${enc(state.papers[0].paper_id)}`);
       return;
     } else if (section === "claims" && !ref) html = await claimsView(OFFICIAL, id, query);
     else if (section === "claims") html = await claimView(OFFICIAL, id, ref);
@@ -108,6 +111,7 @@ async function render() {
   } catch (err) {
     if (token !== renderToken) return;
     main.innerHTML = errorView(err);
+    document.title = "DOMINGRIX AI";
   }
 }
 
@@ -214,6 +218,7 @@ function dashboardView() {
     subtitle: esc(t("dash.subtitle", { n: fmt(P.length) })),
     actions: `<a class="btn" href="#/analyses">${icons.upload} ${esc(t("dash.newAnalysis"))}</a>`,
   })}
+  ${P.length ? "" : uiNotice(t("empty.noResults"), "warn")}
   <div class="kpis">
     ${kpi(t("dash.kArticles"), fmt(P.length), esc(t("dash.kArticlesSub", { n: fmt(totals.documents) })))}
     ${kpi(t("dash.kClaims"), fmt(totals.claims), esc(t("dash.kClaimsSub", { n: fmt(totals.datasets) })))}
@@ -265,13 +270,19 @@ function paperCard(ctx, p) {
     </article>`;
 }
 
+function noResultsView(title) {
+  return `${pageHeader({ eyebrow: "DOMINGRIX AI", title: esc(title) })}${uiNotice(t("empty.noResults"), "warn")}`;
+}
+
 function papersView(ctx) {
   return `${pageHeader({ eyebrow: t("papers.eyebrow"), title: esc(t("papers.title")), subtitle: esc(t("papers.subtitle", { n: fmt(ctx.papers.length) })) })}
+  ${ctx.papers.length || ctx.job ? "" : uiNotice(t("empty.noResults"), "warn")}
   <div class="paper-grid">${ctx.papers.map((p) => paperCard(ctx, p)).join("")}</div>`;
 }
 
 async function paperView(ctx, id) {
-  const p = await api(`${ctx.api}/papers/${enc(id)}`);
+  const p = { ...(await api(`${ctx.api}/papers/${enc(id)}`)) };
+  p.title = ctx.papers.find((x) => x.paper_id === id)?.title || p.title;
   const datasets = (await api(`${ctx.api}/papers/${enc(id)}/datasets`)).datasets;
   const st = p.reproducibility.claims_by_status;
   const scopes = p.reproducibility.claims_by_highest_executed_scope || {};
@@ -981,7 +992,8 @@ function jobStatusHtml(job) {
       ${job.duration_seconds != null && job.status === "done" ? `<span class="faint small">${esc(t("an.duration", { s: job.duration_seconds.toLocaleString(locale()) }))}</span>` : ""}
       ${job.status === "queued" || job.status === "running" ? `<span class="faint small"><span class="spinner inline"></span>${esc(t("an.polling"))}</span>` : ""}</div>
     <ol class="steps">${steps}</ol>
-    ${job.status === "failed" ? `${uiNotice(t("an.failed"), "bad")}<pre class="snapshot" ${ORIGINAL}>${esc(job.error || "")}</pre>` : ""}`;
+    ${job.status === "failed" ? `${uiNotice(t("an.failed"), "bad")}<pre class="snapshot" ${ORIGINAL}>${esc(job.error || "")}</pre>` : ""}
+    ${s && s.dossier_failures ? `${uiNotice(t("an.dossierFailures"), "warn")}<pre class="snapshot" ${ORIGINAL}>${esc(Object.entries(s.dossier_failures).map(([k, v]) => `${k}: ${v}`).join("\n"))}</pre>` : ""}`;
 }
 
 function uploadedFiles(job) {

@@ -38,7 +38,8 @@ from src.analysis_jobs import (
 )
 from src.api_server import make_handler, route
 from src.document_inventory import DEFAULT_PROJECT_ROOT
-from src.results_repository import ResultsRepository
+from src.reproducibility_store import PHASE6_SCHEMA_VERSION
+from src.results_repository import NoCurrentRunError, ResultsRepository, ResultsRepositoryError
 from src.review_service import (
     extraction_diagnostics, job_paper_ids, job_pdf_files, official_pdf_files, resolve_authorized_pdf, review_payload,
 )
@@ -294,13 +295,34 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-uploads", action="store_true", help="Disable the 'New analysis' upload endpoint.")
     parser.add_argument("--workspace", type=Path, default=WORKSPACE_ROOT,
                         help="Folder for uploaded analyses (default: workspace/analyses).")
+    parser.add_argument("--project-root", type=Path, default=None,
+                        help="Serve the results of another root, e.g. a run made by "
+                             "`python -m src.run_review` (workspace/runs/<run_id>). Default: this project.")
     args = parser.parse_args(argv)
-    print("Loading and verifying current results...", file=sys.stderr)
-    repo = ResultsRepository.load()
+    root = (args.project_root or DEFAULT_PROJECT_ROOT).resolve()
+    print(f"Loading and verifying results in {root} ...", file=sys.stderr)
+    try:
+        repo = ResultsRepository.load(project_root=root)
+    except NoCurrentRunError:
+        # A fresh clone has no outputs/: start anyway so "New analysis" can be used.
+        print("No results found (outputs/phase6_reproducibility has no run). Starting with an empty corpus.\n"
+              "  To review papers: python -m src.run_review <papers_folder>\n"
+              "  then open them:   python -m src.app_server --project-root workspace/runs/<run_id>\n"
+              "  or use 'New analysis' in the app.", file=sys.stderr)
+        repo = ResultsRepository(run={"run_index_path": None, "run_index_content_hash": None,
+                                      "schema_version": PHASE6_SCHEMA_VERSION, "determinism": None,
+                                      "recipes": [], "freshness_verified": False}, papers={})
+    except ResultsRepositoryError as exc:
+        print(f"ERROR: the results in {root} cannot be served safely: {exc}\n"
+              "  This happens when the pipeline was run twice in the same root (see docs/FAILURE_CASE.md, KF-2)\n"
+              "  or when outputs are stale. Run `python -m src.run_review <papers_folder>`, which always uses\n"
+              "  a fresh isolated root, and open it with --project-root.", file=sys.stderr)
+        return 2
     analyses = None if args.no_uploads else AnalysisStore(args.workspace)
-    server = create_app_server(repo, host=args.host, port=args.port, analyses=analyses)
+    server = create_app_server(repo, host=args.host, port=args.port, analyses=analyses, corpus_root=root,
+                               deliverables_dir=root / "deliverables")
     print(f"DOMINGRIX AI ready on http://{args.host}:{server.server_address[1]}/  "
-          f"({len(repo.papers)} papers, run {repo.run['run_index_path']})", file=sys.stderr)
+          f"({len(repo.papers)} papers, run {repo.run['run_index_path'] or 'none'})", file=sys.stderr)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

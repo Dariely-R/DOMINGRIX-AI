@@ -204,8 +204,12 @@ def _claim_ref(claim_id: str) -> str:
     return claim_id.rsplit("::", 1)[-1]
 
 
+_INDEX_PREFIX = re.compile(r"^[A-Za-z]?\d{1,3}_(?=.)")
+
+
 def _paper_label(paper_id: str) -> str:
-    return paper_id.split("_", 1)[-1].replace("_", " ")
+    # Drop only an index prefix ("01_", "U01_"); "Smith_2020" keeps its first word.
+    return _INDEX_PREFIX.sub("", paper_id).replace("_", " ")
 
 
 def _natural_c(number: str) -> int:
@@ -435,8 +439,15 @@ class _Builder:
             if f.get("file_format") != "PDF":
                 continue
             rel = f["relative_path"]
+            try:
+                pages = self.reader.pdf_pages(rel)
+            except CitationValidationError:
+                # Unreadable PDF (e.g. corrupted): it has no text to scan for code-availability
+                # mentions. Skipping it here keeps one bad file from aborting the whole dossier;
+                # citations themselves are still validated strictly elsewhere.
+                continue
             sha = self.reader.sha256(rel)
-            for page in self.reader.pdf_pages(rel):
+            for page in pages:
                 text = page.text
                 spans = set()
                 for m in rules.CODE_AVAILABILITY_PATTERN.finditer(text):

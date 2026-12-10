@@ -49,6 +49,9 @@ from src.document_inventory import (
 from src.document_reader import read_document
 
 
+from src.document_inventory import DEFAULT_PAPERS_REL_DIR as _PAPERS_DIR_FOR_CORPUS  # noqa: E402
+from src.document_inventory import DEFAULT_PROJECT_ROOT as _PROJECT_ROOT_FOR_CORPUS  # noqa: E402
+
 def _write_multi_page_pdf(target_path: Path, page_texts: list[str]) -> None:
     """Creates a valid multi-page PDF containing exact ASCII/Latin-1 text lines."""
     writer = pypdf.PdfWriter()
@@ -443,6 +446,11 @@ class TestClaimExtractorTablesCorrectionsAndGuards(unittest.TestCase):
         self.assertIn(CATEGORY_INTERPRETATION, schema_enum)
 
 
+@unittest.skipUnless(
+    (_PROJECT_ROOT_FOR_CORPUS / _PAPERS_DIR_FOR_CORPUS).is_dir(),
+    "CORPUS: requires the hackathon starter papers in Data/AI_Robotix_Hackathon_Papers "
+    "(not distributed with the repository)",
+)
 class TestClaimExtractorStarterCollection(unittest.TestCase):
     """Runs Phase 4 across all five starter papers and verifies file immutability."""
 

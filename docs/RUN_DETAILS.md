@@ -1,100 +1,111 @@
-# Detalles de ejecución: versiones, modelos, proveedores, tiempos y costos
+# Detalles de ejecución: versiones, modelos, proveedores, tiempos y costes
 
-Todo lo que figura aquí se ha leído de los artefactos del proyecto o se ha medido directamente. Lo que no está registrado se indica como tal.
+Todo lo que figura aquí se ha leído de los resultados del proyecto o se ha medido directamente. Lo que no está registrado se indica como tal.
 
-## 1. Ejecución oficial vigente
+## Resumen
 
-| Campo | Valor | Fuente |
-|---|---|---|
-| Índice de la Fase 6 | `run_index.0eea8c2502bf9424.json` (esquema 1.1.0) | `outputs/phase6_reproducibility/` |
-| `content_hash` del índice | `0eea8c2502bf9424b83d82309b0c7ccd45e275c1e9a8fa29b18ddd42ae329de3` | índice de ejecución |
-| Determinismo de la Fase 6 | 2 ejecuciones con hashes idénticos; Fases 4 y 5 no reejecutadas | `determinism` del índice |
-| Manifiesto de Fases 4–5 | generado `2026-12-09T10:48:05Z`, esquema 1.0.0 | `outputs/run_manifest.json` |
-| Dossiers | `deliverables/0eea8c2502bf9424/en/`: 12 archivos (5 dossiers en JSON y Markdown, más el resumen de colección en ambos formatos); no se incluyen en el repositorio público | `deliverables/` |
-| Corpus | 5 artículos, 36 documentos, 53 referencias a conjuntos de datos, 303 afirmaciones | `ResultsRepository` |
-
-### Generadores y su código
-
-| Fase | Generador | Código (SHA-256) |
-|---|---|---|
-| 4 | `heuristic_v1` (`src.claim_extractor`) | `src/claim_extractor.py` `6c434e28a684863ea0f575d654c17cd1911b39bba9450c46c15a732c0b947926` |
-| 4–5 | persistencia | `src/artifact_store.py` `a725c58eef3682dbe51814bf661b93d80e0a872b45e42c1c3a6a93dc87b0a017` |
-| 5 | `deterministic_v1` (`src.evidence_verifier`) | `src/evidence_verifier.py` `6e1856c457c636d870a340c40484cc0aa9a020dfe7f30625bd8b8273ee2ae3a9` |
-| 5 | perfiles de datos | `config/starter_dataset_profiles.json` `2afb035177df32b70a7fd0ea3ab7e108da1bbd588a6671af75cd2fcb91c54960` |
-| 6 | `deterministic_phase6_v1` | 8 módulos con hash en `generator.modules` del índice (`reproducibility_*`, `reproduction_*`, `tolerance_policy`) |
-
-Los hashes de `src/claim_extractor.py`, `src/evidence_verifier.py` y `config/starter_dataset_profiles.json` coinciden con los archivos actuales del repositorio (comprobado con `sha256sum`).
-
-### Entorno registrado
-
-Según `environment` de `outputs/run_manifest.json`:
-
-| Componente | Versión |
+| Pregunta | Respuesta |
 |---|---|
-| Python | 3.15.2 |
-| `pypdf` | 7.3.1 |
-| `openpyxl` | 3.1.5 |
-| `xlrd` | 2.0.2 |
-| `rdata` | 1.1.0 |
+| Modelos utilizados | **Ninguno.** El sistema se basa en reglas deterministas versionadas: `heuristic_v1` (extracción), `deterministic_v1` (verificación) y `deterministic_phase6_v1` (reproducibilidad) |
+| Proveedores de API externos | **Ninguno.** No hay llamadas de red ni claves de API |
+| Tiempo para la colección inicial (5 artículos) | **31–32 s** con un solo comando, unos **6,3 s por artículo** |
+| Coste por colección | **0 en servicios externos.** Solo consume cómputo local (§4) |
+| Comando | `python -m src.run_review <carpeta_de_artículos>` |
 
-Además, en el entorno de pruebas: `python-docx` 1.2.0 y `pytest` 9.2.0.
+## 1. Versiones
 
-Sistema de la máquina de referencia: Windows 11 (10.0.26300), procesador Intel64 Family 6 Model 140, 8 CPU lógicas.
+### Software
+
+| Componente | Versión | Uso |
+|---|---|---|
+| Python | 3.15.2 | Intérprete |
+| `pypdf` | 7.3.1 | Lectura de PDF |
+| `openpyxl` | 3.1.5 | Lectura de `.xlsx` |
+| `xlrd` | 2.0.2 | Lectura de `.xls` |
+| `rdata` | 1.1.0 | Lectura de `.rda` / `.rdata` |
+| `python-docx` | 1.2.0 | Lectura de `.docx` (también la usan las pruebas) |
+| `pytest` | 9.2.0 | Pruebas |
+
+Son las versiones de `requirements.txt`, con las que se generaron y probaron los resultados. Solo se ha probado en Windows 11.
+
+### Reglas y su código
+
+| Etapa | Regla | Huella del código usado en la ejecución oficial (SHA-256) |
+|---|---|---|
+| Extracción | `heuristic_v1` (`src/claim_extractor.py`) | `6c434e28a684863ea0f575d654c17cd1911b39bba9450c46c15a732c0b947926` |
+| Persistencia | `src/artifact_store.py` | `a725c58eef3682dbe51814bf661b93d80e0a872b45e42c1c3a6a93dc87b0a017` |
+| Verificación | `deterministic_v1` (`src/evidence_verifier.py`) | `6e1856c457c636d870a340c40484cc0aa9a020dfe7f30625bd8b8273ee2ae3a9` |
+| Perfiles de datos | `config/starter_dataset_profiles.json` | `2afb035177df32b70a7fd0ea3ab7e108da1bbd588a6671af75cd2fcb91c54960` |
+| Reproducibilidad | `deterministic_phase6_v1` | 8 módulos con su huella registrada en el índice de ejecución |
+
+Cada resultado guarda la huella del código que lo produjo. Si el código cambia, el resultado se detecta como obsoleto.
+
+### Ejecución oficial de la colección inicial
+
+| Campo | Valor |
+|---|---|
+| Índice de ejecución | `run_index.0eea8c2502bf9424.json` (esquema 1.1.0) |
+| Huella del índice | `0eea8c2502bf9424b83d82309b0c7ccd45e275c1e9a8fa29b18ddd42ae329de3` |
+| Control de determinismo | 2 construcciones con huellas idénticas |
+| Corpus | 5 artículos, 36 documentos, 53 referencias a conjuntos de datos, 303 afirmaciones |
+| Dossiers | 5 dossiers (JSON y Markdown) y el resumen de la colección (JSON y Markdown) |
 
 ## 2. Modelos y proveedores
 
-**Ninguno.** El pipeline no usa modelos de lenguaje ni de aprendizaje automático, ni servicios en la nube. Comprobado en el código:
+**Ninguno.** Comprobado en el código:
+- ningún módulo importa bibliotecas de red (`requests`, `httpx`, `urllib.request`);
+- ningún módulo lee variables de entorno ni archivos `.env`;
+- los dossiers se escriben con plantillas fijas y textos literales de los resultados, sin redacción libre.
 
-- Ningún módulo de `src/` ni de `eval/` importa bibliotecas de red (`requests`, `httpx`, `urllib.request`, `google`).
-- Ningún módulo lee variables de entorno ni archivos `.env` (`os.environ`, `getenv`, `dotenv`).
-- `GEMINI_CLAIM_RESPONSE_SCHEMA` y `GEMINI_VERIFICATION_RESPONSE_SCHEMA` son solo esquemas JSON para una integración futura; no hay ningún adaptador que los use.
-- `.env.example` declara `GEMINI_API_KEY`, pero ningún código la lee.
-- El entorno virtual tiene instalado `google-genai` 3.8.0, pero ningún módulo del proyecto lo importa.
-- Los dossiers se escriben con plantillas fijas: «no free-form generation and no language model» (`src/dossier_rules.py`).
-
-Lo que se identifica como «modelo» o «backend» en los artefactos son reglas deterministas: `heuristic_v1`, `deterministic_v1` y `deterministic_phase6_v1`.
+El código aportado por los artículos se inventaría, pero **nunca se ejecuta**.
 
 ## 3. Tiempos medidos
 
-**La duración de la ejecución oficial no está registrada**: los artefactos guardan la fecha de generación, no la duración. Los tiempos siguientes se midieron el 2026-12-09 en la máquina de referencia, con `time.perf_counter`, ejecutando el pipeline completo sobre una copia de `Data/` en un directorio temporal:
+### Colección inicial con un solo comando
 
-| Etapa | Segundos |
+Medido el 2026-12-10 en la máquina de referencia con `python -m src.run_review` sobre el ZIP oficial descomprimido (5 artículos, 38 archivos, 45 MB), sin otros procesos activos. Dos ejecuciones:
+
+| Etapa | Ejecución 1 (s) | Ejecución 2 (s) |
+|---|---|---|
+| Copia aislada de la carpeta | 1,4 | 0,7 |
+| Inventario | 0,5 | 0,5 |
+| Extracción de afirmaciones | 7,1 | 6,2 |
+| Verificación | 3,6 | 3,2 |
+| Persistencia | 0,4 | 0,4 |
+| Reproducibilidad | 1,4 | 1,7 |
+| Dossiers y resumen de la colección | 16,7 | 19,4 |
+| **Total** | **31,1** | **32,1** |
+| **Por artículo** | **6,2** | **6,4** |
+
+Las dos ejecuciones produjeron los mismos resultados que la ejecución oficial: 303 afirmaciones; 4 `Verified`, 0 `Contradicted` y 299 `Cannot be assessed`.
+
+La etapa más costosa es la de los dossiers, porque cada cita se valida contra el documento original antes de escribirla. El artículo más pesado (Mathys 2019: PDF de 13,7 MB y hojas de cálculo de 24 MB) concentra la mayor parte del tiempo de lectura.
+
+### Otras mediciones
+
+| Medición | Resultado |
 |---|---|
-| Inventario | 0,05 |
-| Fase 4 (extracción) | 12,84 |
-| Fase 5 (verificación) | 3,67 |
-| Persistencia | 0,39 |
-| Fase 6 (incluye la doble ejecución de control) | 1,45 |
-| Carga de `ResultsRepository` | 0,83 |
-| Dossiers | 15,40 |
-| **Total** | **34,63** |
+| Un artículo de 5 páginas sin datos (copia de Strittmatter 1993) | 1,0 a 1,6 s de procesamiento |
+| Análisis subido desde «Nuevo análisis» (1 PDF y 1 archivo de código) | 1,1 s y 2,6 s en dos ejecuciones |
+| Suite completa de pruebas, con el corpus presente | 393 superadas en 172,8 s |
 
-Esa ejecución produjo 5 artículos y 303 afirmaciones.
+Máquina de referencia: Windows 11 (10.0.26300), procesador Intel64 Family 6 Model 140, 8 CPU lógicas. Son mediciones en una sola máquina y sin análisis estadístico: sirven como orden de magnitud.
 
-| Otra medición | Resultado |
-|---|---|
-| Análisis subido desde «Nuevo análisis»: 1 PDF (copia de Strittmatter 1993) + 1 archivo de código | 1,11 s y 2,57 s en dos ejecuciones (`duration_seconds` del trabajo), 13 afirmaciones y 4 archivos de dossier |
-| Suite de pruebas completa (`python -B -m pytest -q -p no:cacheprovider`), antes de la revisión científica (P0) | 316 superadas en 141,77 s |
-| Suite completa en el proyecto local tras P0 (con `Data/`, `outputs/` y `eval/`) | 366 superadas en 144,85 s |
-| Copia limpia con solo los archivos publicados, sin `Data/` ni `outputs/` | 265 superadas, 31 omitidas y 13 fallidas (pruebas que requieren el corpus) en 27,95 s |
-| Copia limpia con `Data/` y `outputs/` regenerados con el comando del README | 308 superadas y 1 omitida en 123,72 s; el pipeline tardó 27,7 s |
+## 4. Costes
 
-Son mediciones únicas en una sola máquina, sin repeticiones ni análisis estadístico; sirven como orden de magnitud.
+- **Ejecución:** no hay llamadas a servicios de pago ni a servicios externos, así que el coste por artículo y por colección en servicios externos es **0**. Solo se consume el cómputo local medido en §3: unos 6 s de ejecución por artículo en un equipo de 8 CPU lógicas.
+- **Infraestructura:** no necesita GPU, servidor ni conexión a internet una vez instaladas las dependencias.
+- **Desarrollo:** los costes de desarrollo no están registrados.
 
-## 4. Costos
+## 5. Reproducibilidad de los resultados
 
-- **Costos de cómputo del pipeline:** no hay llamadas a API de pago ni a servicios externos (§2), así que ejecutarlo no genera costos de uso de modelos ni de proveedores. Solo consume el cómputo local medido en §3.
-- **Costos de desarrollo** (herramientas, asistentes o servicios usados para construir el proyecto): **no están registrados** en el repositorio.
-
-## 5. Reproducibilidad de la regeneración
-
-Al regenerar el pipeline completo sobre una copia de `Data/` (2026-12-09):
+Ejecutar la revisión de nuevo sobre la colección inicial da:
 
 | Elemento | Resultado |
 |---|---|
-| Afirmaciones | 303, igual que la ejecución oficial |
-| Artefactos de las Fases 4 y 5 | `content_hash` idéntico en 4 de 5 artículos |
-| Artefactos de la Fase 6 | Idénticos en 4 de 5 artículos |
-| Mathys 2019 | Difiere por un aviso de `pypdf` con una dirección de memoria; sus afirmaciones son idénticas ([KNOWN_FAILURES.md, KF-2](KNOWN_FAILURES.md#kf-2-hash-de-la-fase-4-no-reproducible-entre-procesos-y-ambiguousrunerror-al-repetir-el-pipeline)) |
-| Índice de ejecución | Distinto por la diferencia anterior: `28ebbaa554ab2d48` frente a `0eea8c2502bf9424` |
-| Dossiers regenerados a partir de los artefactos oficiales | Idénticos byte a byte a los 12 publicados |
+| Afirmaciones y veredictos | Idénticos a la ejecución oficial |
+| Resultados de extracción y verificación | Huella idéntica en 4 de 5 artículos |
+| Mathys 2019 | Sus afirmaciones son idénticas, pero la huella difiere por una advertencia del lector de PDF que contiene una dirección de memoria ([FAILURE_CASE.md, KF-2](FAILURE_CASE.md#2-kf-2-hash-no-reproducible-entre-procesos)) |
+| Índice de ejecución | Distinto del oficial por la diferencia anterior |
+
+Cada ejecución de `run_review` usa una carpeta nueva, así que esta diferencia no impide repetir la revisión ni abrir sus resultados.

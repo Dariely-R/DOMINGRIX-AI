@@ -101,6 +101,7 @@ const en = {
   "dash.gaps": "Why claims cannot be assessed",
   "dash.gapsNote": "Phase 5 gap reasons",
   "dash.newAnalysis": "New analysis",
+  "empty.noResults": "No reviewed papers are loaded yet. Use 'New analysis' to upload a paper, or run python -m src.run_review <papers_folder> and open the result with python -m src.app_server --project-root <run_folder>.",
 
   "papers.eyebrow": "Corpus",
   "papers.title": "Articles",
@@ -293,6 +294,7 @@ const en = {
   "an.kind.data": "Dataset",
   "an.kind.code": "Code",
   "an.failed": "The analysis failed. The pipeline error is shown below (original message).",
+  "an.dossierFailures": "The analysis finished, but some dossiers could not be generated. Their errors are listed below (original message).",
   "an.results": "Results",
   "an.noPapers": "The pipeline finished but produced no article results.",
   "an.dossiers": "Generated dossiers",
@@ -491,6 +493,7 @@ const es = {
   "dash.gaps": "Por qué no se pueden evaluar afirmaciones",
   "dash.gapsNote": "motivos de la Fase 5",
   "dash.newAnalysis": "Nuevo análisis",
+  "empty.noResults": "Todavía no hay artículos revisados. Usa «Nuevo análisis» para subir un artículo, o ejecuta python -m src.run_review <carpeta_de_artículos> y abre el resultado con python -m src.app_server --project-root <carpeta_de_la_ejecución>.",
 
   "papers.eyebrow": "Corpus",
   "papers.title": "Artículos",
@@ -683,6 +686,7 @@ const es = {
   "an.kind.data": "Datos",
   "an.kind.code": "Código",
   "an.failed": "El análisis falló. Debajo se muestra el error del pipeline (mensaje original).",
+  "an.dossierFailures": "El análisis terminó, pero algunos dossiers no se pudieron generar. Debajo se indican sus errores (mensaje original).",
   "an.results": "Resultados",
   "an.noPapers": "El pipeline terminó pero no produjo resultados de artículos.",
   "an.dossiers": "Dossiers generados",

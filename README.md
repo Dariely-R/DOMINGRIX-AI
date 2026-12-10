@@ -1,78 +1,114 @@
 # DOMINGRIX AI
 
-**Integridad de afirmaciones científicas.** DOMINGRIX AI lee artículos científicos (PDF) junto con sus suplementos y datos, extrae las afirmaciones explícitas, las contrasta con la evidencia disponible y vuelve a calcular, cuando los datos lo permiten, los valores publicados. El resultado se puede consultar en una aplicación web local y en dossiers por artículo.
+**Revisión trazable de artículos científicos.** DOMINGRIX AI lee cada artículo de una colección junto con sus suplementos, datos y código. Extrae sus afirmaciones, las contrasta con la evidencia disponible y, cuando los datos lo permiten, vuelve a calcular los valores publicados. Por cada artículo escribe un **dossier de revisión** en el que cada hallazgo apunta a su fuente exacta (archivo, página, sección, tabla, figura o fila), y al final un **resumen de la colección**.
 
-El pipeline es **determinista y funciona sin conexión**: no llama a modelos de lenguaje ni a servicios externos, y no ejecuta código incluido en los artículos ([docs/RUN_DETAILS.md](docs/RUN_DETAILS.md)).
+- **Un solo comando** para revisar cualquier carpeta de artículos.
+- **Local y sin costes de servicios externos:** unos 6 segundos por artículo en un portátil.
+- **Determinista:** las mismas entradas producen los mismos resultados.
+- **Prudente:** si la evidencia no basta, lo dice (`Cannot be assessed`) en lugar de suponer.
+- **Seguro:** nunca modifica los archivos de entrada y nunca ejecuta el código que acompaña a los artículos.
 
-## Problema que resuelve
+---
 
-Comprobar a mano si lo que afirma un artículo coincide con sus propias tablas, figuras y datos es lento y propenso a errores. DOMINGRIX AI automatiza la parte comprobable de ese trabajo y deja trazabilidad completa:
+## Contenido
 
-- cada afirmación se cita **literalmente** y con su ubicación exacta (archivo, página, sección, caracteres);
-- cada veredicto indica **qué evidencia se usó y con qué alcance** (coherencia con lo publicado, datos procesados por los autores, etc.);
-- cuando no hay material suficiente, el sistema lo dice (`Cannot be assessed`, con el motivo) en lugar de dar por buena la afirmación.
+1. [El problema](#1-el-problema)
+2. [Qué produce](#2-qué-produce)
+3. [Cómo funciona](#3-cómo-funciona)
+4. [Requisitos](#4-requisitos)
+5. [Instalación](#5-instalación)
+6. [Ejecución con un solo comando](#6-ejecución-con-un-solo-comando)
+7. [Ver los resultados en la aplicación web](#7-ver-los-resultados-en-la-aplicación-web)
+8. [Cómo interpretar los resultados](#8-cómo-interpretar-los-resultados)
+9. [Resultados en la colección inicial](#9-resultados-en-la-colección-inicial)
+10. [Pruebas](#10-pruebas)
+11. [API](#11-api)
+12. [Estructura del repositorio](#12-estructura-del-repositorio)
+13. [Documentación](#13-documentación)
+14. [Limitaciones conocidas](#14-limitaciones-conocidas)
 
-El sistema no sustituye la revisión experta: ayuda a localizar qué está respaldado por el material disponible y qué no se puede comprobar.
+---
 
-## Funcionamiento general
+## 1. El problema
 
-1. **Inventario** de los archivos de cada artículo (PDF, suplementos, datos, documentación).
-2. **Extracción** de afirmaciones explícitas del texto con `heuristic_v1` (Fase 4).
-3. **Verificación** de cada afirmación frente a la evidencia disponible (Fase 5).
-4. **Persistencia** en artefactos JSON con hash de contenido.
-5. **Reproducibilidad**: recálculo independiente cuando existe una receta para esos datos (Fase 6).
-6. **Consulta** en la aplicación web local y en dossiers por artículo.
+Antes de publicarse, un artículo lo revisan pocos expertos, que rara vez tienen tiempo de rehacer los cálculos o comprobar cada cifra. Los errores se cuelan, y las revisiones casi nunca indican dónde está la evidencia, así que nadie puede comprobarlas.
 
-| Fase | Módulo | Qué hace |
-|---|---|---|
-| Inventario | `src/document_inventory.py` | Cataloga artículos, suplementos, datos y documentación, y clasifica el rol de cada archivo |
-| Fase 4 | `src/claim_extractor.py` | Extrae afirmaciones textuales con el extractor `heuristic_v1` y conserva su posición exacta en el documento |
-| Fase 5 | `src/evidence_verifier.py` | Veredicto por afirmación: `Verified`, `Contradicted` o `Cannot be assessed` |
-| Persistencia | `src/artifact_store.py` | Artefactos JSON canónicos con hash de contenido y detección de obsolescencia |
-| Fase 6 | `src/reproducibility_engine.py` | Recálculo independiente mediante recetas declarativas; estados por dimensión y alcance científico |
-| Fase 7 | `src/results_repository.py`, `src/api_server.py` | Instantánea de solo lectura y API JSON |
-| Fase 8 | `src/app_server.py`, `frontend/` | Aplicación web: panel, artículos, afirmaciones, dossiers y «Nuevo análisis» |
-| Dossiers | `src/collection_summary.py` | Dossier por artículo y resumen de la colección, generados con plantillas (sin texto libre) |
+DOMINGRIX AI comprueba cada afirmación frente al material del propio artículo y deja constancia de todo:
 
-La metodología y sus límites están en [docs/METHODOLOGY.md](docs/METHODOLOGY.md). Los fallos conocidos y comprobados están en [docs/KNOWN_FAILURES.md](docs/KNOWN_FAILURES.md); conviene leerlos antes de interpretar resultados.
+- **qué** afirma el artículo, citado literalmente;
+- **con qué** se comprobó y **hasta dónde** llega esa comprobación;
+- **dónde** está cada evidencia;
+- **qué no** se pudo comprobar y por qué.
 
-### Arquitectura y tecnologías
+## 2. Qué produce
 
-- **Backend:** Python 3 con la biblioteca estándar (`http.server`, `json`, `hashlib`…); servidor HTTP local sin frameworks.
-- **Lectura de documentos:** `pypdf` (PDF), `openpyxl` (`.xlsx`), `xlrd` (`.xls`), `rdata` (`.rda`), `python-docx` (`.docx`).
-- **Frontend:** HTML, CSS y JavaScript sin dependencias externas ni CDN, servido por la propia aplicación con una política CSP restrictiva.
-- **Artefactos:** JSON canónico con SHA-256 por artefacto y por archivo de origen; la aplicación los verifica al cargar.
-- **Pruebas:** `pytest`.
-- **Sin modelos de lenguaje ni servicios externos** en el pipeline actual.
+### Un dossier por artículo (JSON y Markdown)
 
-## Resultados actuales (ejecución `0eea8c2502bf9424`)
-
-Corpus de 5 artículos, 36 documentos y 53 referencias a conjuntos de datos.
-
-| | Recuento |
+| Sección del dossier | Contenido |
 |---|---|
-| Afirmaciones extraídas (Fase 4) | 303 |
-| `Verified` / `Contradicted` / `Cannot be assessed` (Fase 5) | 4 / 0 / 299 |
-| `PARTIALLY_REPRODUCED` / `NOT_ASSESSABLE` / `REPRODUCED` (Fase 6) | 15 / 288 / 0 |
-| Recetas de reproducción | 5 (2 de Meigs 2008, 3 de Strittmatter 1993) |
+| 1. Summary | Resumen de la revisión en ≤ 150 palabras, con el recuento de palabras |
+| 2. Principal claims | Afirmaciones principales numeradas (C1, C2…), con texto literal y cita |
+| 3. Evidence and verdict per principal claim | Veredicto (`Verified` / `Contradicted` / `Cannot be assessed`), alcance de la comprobación, razonamiento, evidencia citada y estado de reproducibilidad |
+| 4. Data check | Datos aportados, comprobaciones ejecutadas sobre ellos y procedencia de los archivos |
+| 5. Code check | Código aportado («disponible, no ejecutado») o ausente, y menciones a su disponibilidad en el texto |
+| 6. Information gaps | Información que falta para poder comprobar (separada de los problemas) |
+| 7. Reporting problems | Discrepancias documentadas |
+| 9. Questions to the authors | Preguntas ligadas a cada laguna o discrepancia |
+| 10. Technical recommendation | Recomendación con su justificación y la confianza de los veredictos en que se apoya |
+| 11. All claims | Todas las afirmaciones extraídas con su veredicto |
+| 12. Citations | Cada cita con archivo, página, posiciones de carácter o fila, y huella SHA-256 |
+| 13. Limitations | Lo que la revisión no cubre |
 
-`PARTIALLY_REPRODUCED` indica comprobaciones de alcance limitado. **Nunca** significa que la afirmación científica se haya reproducido ([docs/METHODOLOGY.md](docs/METHODOLOGY.md#6-límites-científicos)).
+### Un resumen de la colección (JSON y Markdown)
 
-## Requisitos
+- Artículos revisados y sus recuentos.
+- Hallazgos concordantes y contradicciones entre artículos.
+- Datos compartidos: archivos idénticos usados en varios artículos.
+- Evidencia adicional necesaria.
+- Límites generales.
 
-- Probado con **Python 3.15.2** en Windows 11. No se ha comprobado con otras versiones de Python.
-- Las dependencias están en `requirements.txt`, con las versiones con las que se generó y probó la ejecución actual:
+## 3. Cómo funciona
+
+```
+carpeta de artículos ──► python -m src.run_review <carpeta>
+                              │  copia aislada en workspace/runs/<id>/ (la carpeta original no se toca)
+                              ▼
+  1. Inventario ──────────► qué archivos hay y qué papel tiene cada uno
+  2. Lectura ─────────────► texto por página (PDF), filas (CSV / XLSX / XLS / RDA), documentación
+  3. Extracción ──────────► afirmaciones literales con ubicación exacta
+  4. Verificación ────────► veredicto por afirmación, con evidencia y alcance
+  5. Persistencia ────────► resultados JSON con huella y control de obsolescencia
+  6. Reproducibilidad ────► recálculo independiente cuando hay datos y receta
+  7. Dossiers ────────────► un dossier por artículo + resumen de la colección
+```
+
+- **Lectura.** Cada PDF se lee página a página con `pypdf`, conservando el número de página. Las tablas se leen fila a fila y cada fila conserva su número, para poder citarla.
+- **Extracción.** Las reglas del extractor `heuristic_v1` localizan las afirmaciones del texto: hallazgos, métodos, limitaciones, hipótesis e interpretaciones. Cada una se guarda **literalmente**, con su archivo, página, sección y posiciones de carácter.
+- **Verificación.** Cada afirmación se divide en unidades con sus cifras. Esas cifras se contrastan con las tablas y datos del artículo mediante comprobaciones explícitas: coincidencia de valores, sumas, porcentajes, valores P, correcciones por comparaciones múltiples… Cada veredicto registra su evidencia, su razonamiento y su **alcance**.
+- **Reproducibilidad.** Cuando hay datos y una receta para ellos, el sistema recalcula los valores publicados de forma independiente, con tolerancias explícitas.
+- **Dossiers.** Se escriben con plantillas fijas y textos literales de los resultados, sin redacción libre. Antes de escribirlo, cada cita se valida contra el archivo original.
+
+La explicación completa está en el [documento del proyecto](docs/PROJECT.md).
+
+## 4. Requisitos
+
+- **Python 3.15** (probado con 3.15.2 en Windows 11; no se ha comprobado con otras versiones ni sistemas).
+- Las dependencias de [`requirements.txt`](requirements.txt):
 
 | Paquete | Versión | Uso |
 |---|---|---|
-| `pypdf` | 7.3.1 | Lectura de PDF (obligatorio) |
-| `openpyxl` | 3.1.5 | Lectura de `.xlsx` (obligatorio: se importa al cargar el lector) |
-| `xlrd` | 2.0.2 | Lectura de `.xls` (el corpus actual contiene uno) |
+| `pypdf` | 7.3.1 | Lectura de PDF |
+| `openpyxl` | 3.1.5 | Lectura de `.xlsx` |
+| `xlrd` | 2.0.2 | Lectura de `.xls` |
 | `rdata` | 1.1.0 | Lectura de `.rda` / `.rdata` |
-| `python-docx` | 1.2.0 | Lectura de `.docx`; también la usan las pruebas |
+| `python-docx` | 1.2.0 | Lectura de `.docx` (también la usan las pruebas) |
 | `pytest` | 9.2.0 | Pruebas |
 
-## Instalación
+No hace falta ninguna clave, cuenta ni conexión a internet después de instalar las dependencias.
+
+## 5. Instalación
+
+Windows (PowerShell):
 
 ```powershell
 git clone https://github.com/Dariely-R/DOMINGRIX-AI.git
@@ -81,190 +117,258 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-En Linux o macOS, el intérprete del entorno es `.venv/bin/python` (no se ha probado en esos sistemas).
+Linux o macOS (no probado): igual, pero usando `.venv/bin/python` en lugar de `.\.venv\Scripts\python.exe`.
 
-Todos los comandos de este README se ejecutan desde la raíz del repositorio con el intérprete del entorno virtual (`.\.venv\Scripts\python.exe`).
+Todos los comandos siguientes se ejecutan desde la carpeta del repositorio con el intérprete del entorno virtual.
 
-## Configuración
-
-- **No hace falta ninguna clave de API.** `.env.example` declara `GEMINI_API_KEY`, pero ningún módulo lee variables de entorno ni archivos `.env`. Está reservada para una integración futura que no existe.
-- **Corpus.** Los artículos se colocan en `Data/AI_Robotix_Hackathon_Papers/<id_artículo>/`:
-  - `paper.pdf` (documento principal);
-  - `supplements/` (material suplementario);
-  - `data/` (datos);
-  - un `README.md` opcional.
-
-  El identificador debe cumplir `^[A-Za-z0-9][A-Za-z0-9._\-]*$`, por ejemplo `03_Strittmatter_1993_APOE_Alzheimers`.
-- **Perfiles de datos.** `config/starter_dataset_profiles.json` describe los conjuntos de datos conocidos. Un perfil solo se aplica si coinciden **a la vez** el `paper_id` y el SHA-256 del archivo; un archivo modificado deja de recibir perfil.
-- **Qué no se publica en el repositorio** (ver `.gitignore`):
-  - `Data/` (artículos y datos originales del hackathon; pertenecen a sus autores y editoriales);
-  - `outputs/` (artefactos de las Fases 4–6);
-  - `deliverables/` (dossiers de la ejecución oficial);
-  - `eval/` (conjuntos de frases y herramientas de evaluación del extractor);
-  - `workspace/` (análisis subidos desde la aplicación);
-  - `.env` y el entorno virtual.
-
-  Para usar la aplicación hay que aportar `Data/` con el corpus y generar `outputs/` con el paso 1 de «Ejecución».
-
-## Ejecución
-
-### 1. Generar los artefactos
-
-Las Fases 4 y 5 no tienen línea de comandos propia. El pipeline completo se ejecuta con la misma función que usa la aplicación para los análisis subidos:
+## 6. Ejecución con un solo comando
 
 ```powershell
-.\.venv\Scripts\python.exe -c "from pathlib import Path; from src.analysis_jobs import run_existing_pipeline; run_existing_pipeline(Path('.').resolve(), print)"
+.\.venv\Scripts\python.exe -m src.run_review <carpeta>
 ```
 
-Encadena inventario, Fase 4, Fase 5, persistencia, Fase 6 y dossiers (`deliverables/<hash>/en/`). Con los 5 artículos tardó unos 35 s en la máquina de referencia ([docs/RUN_DETAILS.md](docs/RUN_DETAILS.md#3-tiempos-medidos)).
+### Qué carpetas acepta
 
-> **Ejecútalo una sola vez por raíz de proyecto.** Si se repite sobre un `outputs/` existente, la Fase 4 sobrescribe sus artefactos. Además, el artefacto de Mathys 2019 no es idéntico entre procesos y aparece un segundo índice de la Fase 6; desde ese momento la aplicación y los dossiers se niegan a cargar (`AmbiguousRunError`). Para regenerar, usa una copia limpia del repositorio. Detalles en [KF-2](docs/KNOWN_FAILURES.md#kf-2-hash-de-la-fase-4-no-reproducible-entre-procesos-y-ambiguousrunerror-al-repetir-el-pipeline).
+| Forma de la carpeta | Ejemplo |
+|---|---|
+| Una **colección**: cada subcarpeta es un artículo | `AI_Robotix_Hackathon_Papers\` con `01_Meigs…\`, `02_Cohen…\`… |
+| Un **artículo suelto**: contiene directamente un PDF | `mi_articulo\paper.pdf` |
+| Una carpeta que **contiene** una colección | La carpeta donde se descomprimió el ZIP de la colección |
 
-Comandos por etapa disponibles:
+Dentro de cada artículo, el sistema reconoce:
+- el PDF principal (cualquier nombre);
+- `supplements/`;
+- `data/` (CSV, XLSX, XLS, RDA);
+- la documentación (Markdown, `.Rd`);
+- el código (`.py`, `.R`, `.ipynb`…). El código se inventaría, pero **nunca se ejecuta**.
+
+Si el nombre de una carpeta tiene espacios, acentos o símbolos, se convierte en un identificador seguro y el cambio se indica en pantalla.
+
+### Ejemplo con la colección inicial del hackathon
+
+Descomprime el ZIP oficial (por ejemplo, en `C:\datos\coleccion`) y ejecuta:
 
 ```powershell
-# Inventario (escribe outputs/document_inventory.json; --output permite otro destino)
-.\.venv\Scripts\python.exe -m src.document_inventory
-
-# Fase 6 sin escribir nada (requiere los artefactos de las Fases 4 y 5)
-.\.venv\Scripts\python.exe -m src.reproducibility_engine --dry-run
-
-# Fase 6 con escritura (--paper <id> limita a un artículo; es repetible)
-.\.venv\Scripts\python.exe -m src.reproducibility_engine
-
-# Dossiers y resumen de colección en la carpeta indicada
-.\.venv\Scripts\python.exe -m src.collection_summary --output-root deliverables
+.\.venv\Scripts\python.exe -m src.run_review C:\datos\coleccion --output C:\datos\dossiers
 ```
 
-`collection_summary` **nunca sobrescribe**: si un archivo de destino existe con otro contenido, se detiene con `DeliverableConflictError`. Solo existe el catálogo de plantillas en inglés; `--language es` se rechaza con `CatalogueUnavailableError`, porque las plantillas no se traducen automáticamente.
+Salida real (resumida):
 
-### 2. Aplicación web
+```
+DOMINGRIX AI run 20261210T…: 5 paper(s) from C:\datos\coleccion
+  - 01_Meigs_2008_Type_2_Diabetes: 5 file(s)
+  - 02_Cohen_2018_CancerSEEK: 3 file(s)
+  - 03_Strittmatter_1993_APOE_Alzheimers: 4 file(s)
+  - 04_Parsons_2008_Glioblastoma: 11 file(s)
+  - 05_Mathys_2019_Alzheimers_Single_Cell: 13 file(s)
+Code files are copied but never executed.
+  [   1.4s] inventory
+  [   1.9s] phase4
+  [   9.0s] phase5
+  [  12.6s] persist
+  [  13.0s] phase6
+  [  14.4s] dossiers
 
-```powershell
-.\.venv\Scripts\python.exe -m src.app_server
+Done in 31.1 s (6.2 s per paper). Local processing only: no API calls, no API cost.
+  01_Meigs_2008_Type_2_Diabetes: 42 claims · Verified 2 · Contradicted 0 · Cannot be assessed 40
+  02_Cohen_2018_CancerSEEK: 43 claims · Verified 1 · Contradicted 0 · Cannot be assessed 42
+  03_Strittmatter_1993_APOE_Alzheimers: 18 claims · Verified 0 · Contradicted 0 · Cannot be assessed 18
+  04_Parsons_2008_Glioblastoma: 58 claims · Verified 1 · Contradicted 0 · Cannot be assessed 57
+  05_Mathys_2019_Alzheimers_Single_Cell: 142 claims · Verified 0 · Contradicted 0 · Cannot be assessed 142
+
+Dossiers and collection summary: …\workspace\runs\20261210T…\deliverables\<hash>\en
+Copied to: C:\datos\dossiers
+Open them in the web app: python -m src.app_server --project-root "…\workspace\runs\20261210T…"
 ```
 
-Abre http://127.0.0.1:8000/. Al arrancar, el servidor carga y verifica los artefactos de `outputs/`; si falta la ejecución de la Fase 6 o hay más de una vigente, no arranca. En un clon recién descargado, sin `outputs/`, se detiene con `NoCurrentRunError`: primero hay que ejecutar el paso 1.
+### Dónde quedan los resultados
+
+```
+workspace/runs/<id_de_ejecución>/
+├── run_input.json                  qué carpeta se revisó y cómo se nombró cada artículo
+├── Data/…                          copia de trabajo de los artículos
+├── outputs/                        resultados intermedios con huella (extracción, verificación, reproducibilidad)
+└── deliverables/<hash>/en/
+    ├── dossiers/<artículo>.dossier.md     ← dossier legible
+    ├── dossiers/<artículo>.dossier.json   ← dossier estructurado (validado con su esquema)
+    ├── collection_summary.md              ← resumen de la colección
+    └── collection_summary.json
+```
+
+### Opciones
 
 | Opción | Efecto |
 |---|---|
-| `--host`, `--port` | Dirección (por defecto `127.0.0.1:8000`) |
-| `--workspace <carpeta>` | Dónde se guardan los análisis subidos (por defecto `workspace/analyses`) |
-| `--no-uploads` | Desactiva «Nuevo análisis»; el resto queda en solo lectura |
+| `--output <carpeta>` | Copia además los dossiers y el resumen a esa carpeta, que debe no existir o estar vacía. Nunca se sobrescribe nada |
+| `--runs-root <carpeta>` | Dónde se crean las ejecuciones (por defecto, `workspace/runs`) |
 
-Solo la API, sin interfaz:
+Cada ejecución crea una carpeta nueva, así que repetir la revisión nunca choca con una anterior.
+
+### Códigos de salida
+
+| Código | Significado |
+|---|---|
+| 0 | Todos los dossiers y el resumen se generaron |
+| 1 | La revisión terminó, pero algún dossier no se pudo generar; se indica cuál y por qué |
+| 2 | Carpeta no válida, `--output` no vacío o error en la ejecución |
+
+## 7. Ver los resultados en la aplicación web
 
 ```powershell
-.\.venv\Scripts\python.exe -m src.api_server --port 8000
+.\.venv\Scripts\python.exe -m src.app_server --project-root workspace\runs\<id_de_ejecución>
 ```
 
-### 3. Pruebas
+Abre http://127.0.0.1:8000/.
+
+| Vista | Qué muestra |
+|---|---|
+| **Panel** | Veredictos, estados de reproducibilidad, alcance máximo alcanzado y motivos por los que no se pudo evaluar |
+| **Artículos** | Documentos, conjuntos de datos, recetas de recálculo y huellas de cada artículo |
+| **Afirmaciones** | Tabla filtrable por veredicto, categoría, estado y alcance, con búsqueda. La ficha de cada afirmación muestra su texto literal, su ubicación, la evidencia y todas las comprobaciones |
+| **Revisión** (botón en cada artículo) | Visor del **PDF original**: al seleccionar una afirmación, salta a su página. Al lado, el **diagnóstico de extracción** por documento y el **panel de veredictos**, separado en Verified / Contradicted / Cannot be assessed y siempre con su alcance |
+| **Dossiers** | Lectura de los dossiers y del resumen de la colección |
+| **Nuevo análisis** | Subida de 1 a 5 artículos (PDF obligatorio; suplementos, datos y código opcionales; máximo 40 archivos y 100 MB). Cada análisis se procesa en una carpeta aislada, con el mismo flujo, y el PDF se puede leer mientras tanto |
+| **Preferencias** | Interfaz en español o inglés y tema claro u oscuro. Los textos de los artículos y los dossiers se muestran siempre en su idioma original |
+
+| Opción de `app_server` | Efecto |
+|---|---|
+| `--project-root <carpeta>` | Carpeta cuyos resultados se muestran. Por defecto, la del repositorio |
+| `--host`, `--port` | Dirección (por defecto `127.0.0.1:8000`) |
+| `--workspace <carpeta>` | Dónde se guardan los análisis subidos (por defecto `workspace/analyses`) |
+| `--no-uploads` | Desactiva «Nuevo análisis» |
+
+Comportamiento sin resultados:
+- **En un clon recién descargado,** la aplicación arranca vacía y explica cómo obtener resultados. «Nuevo análisis» funciona desde el primer momento.
+- **Si la carpeta tiene resultados ambiguos u obsoletos,** la aplicación no arranca y explica la causa, en lugar de mostrar datos dudosos.
+
+El servidor escucha solo en `127.0.0.1` y no tiene autenticación: está pensado para uso local.
+
+## 8. Cómo interpretar los resultados
+
+### Veredictos
+
+| Veredicto | Significado |
+|---|---|
+| `Verified` | La afirmación coincide con la evidencia disponible **dentro del alcance indicado** |
+| `Contradicted` | La evidencia disponible contradice la afirmación |
+| `Cannot be assessed` | No hay evidencia suficiente para juzgar. **No significa «falso»**; el motivo siempre se indica |
+
+### Alcance de una comprobación
+
+Un `Verified` siempre lleva su alcance:
+
+| Alcance | Significado |
+|---|---|
+| `published_report_consistency_verification` | Coherencia con valores publicados por los autores. No se reanalizan datos |
+| `author_processed_data_verification` | Comparación con datos ya procesados por los autores |
+| `independent_raw_data_verification` | Comparación con datos brutos |
+| `internal_arithmetic_consistency` | Solo coherencia aritmética interna |
+| `unverified` | No se pudo ejecutar ninguna comprobación |
+
+### Reproducibilidad
+
+| Estado | Significado |
+|---|---|
+| `REPRODUCED` | Las cuatro dimensiones (computacional, estadística, datos y metodológica) se reprodujeron |
+| `PARTIALLY_REPRODUCED` | Pasaron comprobaciones de alcance limitado. **No** es una reproducción completa |
+| `NOT_REPRODUCED` | El recálculo no coincide con lo publicado |
+| `NOT_ASSESSABLE` | No había datos o receta para recalcular. No es evidencia en contra |
+
+## 9. Resultados en la colección inicial
+
+| | Valor |
+|---|---|
+| Artículos / documentos / referencias a conjuntos de datos | 5 / 36 / 53 |
+| Afirmaciones extraídas | 303 |
+| `Verified` / `Contradicted` / `Cannot be assessed` | 4 / 0 / 299 |
+| `PARTIALLY_REPRODUCED` / `NOT_ASSESSABLE` / `REPRODUCED` | 15 / 288 / 0 |
+| Tiempo total con un solo comando | 31–32 s (≈ 6,3 s por artículo) |
+| Coste en servicios externos | 0 |
+
+`Cannot be assessed` es el estado mayoritario porque los artículos casi nunca aportan los datos subyacentes. El sistema lo declara en lugar de suponer.
+
+Detalles de versiones, tiempos y costes: [docs/RUN_DETAILS.md](docs/RUN_DETAILS.md).
+
+## 10. Pruebas
 
 ```powershell
 .\.venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider
 ```
 
-Resultados comprobados el 2026-12-09 sobre una copia limpia con exactamente los archivos de este repositorio ([docs/RUN_DETAILS.md](docs/RUN_DETAILS.md#3-tiempos-medidos)):
-
-| Escenario | Resultado |
+| Escenario | Resultado comprobado |
 |---|---|
-| Clon sin `Data/` ni `outputs/` | 265 superadas, 31 omitidas, **13 fallidas** |
-| Clon con `Data/` (corpus del hackathon) y `outputs/` generados con el paso 1 | 308 superadas, 1 omitida |
+| Clon limpio, sin la colección ni resultados | **292 superadas, 44 omitidas, 0 fallidas** (≈ 35 s) |
+| Proyecto completo, con la colección y los resultados oficiales | **393 superadas, 0 omitidas, 0 fallidas** (≈ 3 min) |
 
-Las 13 fallidas sin corpus son pruebas de integración de las Fases 1–5 (`test_artifact_store`, `test_claim_extractor`, `test_document_inventory`, `test_document_reader`, `test_evidence_verifier`) que leen los artículos reales de `Data/` y no se omiten cuando faltan. No indican un fallo del código: necesitan el corpus. Las pruebas de las herramientas de evaluación (`eval/`) no se publican junto con esa carpeta.
+Las pruebas que necesitan la colección inicial o resultados ya generados **se omiten de forma explícita** cuando faltan, y el motivo aparece con `-rs`. Por ejemplo: «CORPUS: requires the hackathon starter papers in Data/AI_Robotix_Hackathon_Papers». Si la colección está presente pero incompleta, esas pruebas fallan en lugar de omitirse.
 
-## Uso de la aplicación
+Para ejecutar también esas pruebas, copia la colección en `Data/AI_Robotix_Hackathon_Papers/` y genera los resultados en la raíz del repositorio **una sola vez**:
 
-- **Panel.** Recuentos de la colección: veredictos de la Fase 5, estados de la Fase 6, alcance científico máximo y motivos por los que no se pudo evaluar.
-- **Artículos.** Documentos fuente, conjuntos de datos indexados, recetas y hashes de procedencia de cada artículo.
-- **Afirmaciones.** Tabla filtrable por veredicto, categoría, estado y alcance, con búsqueda libre. El detalle muestra:
-  - el texto literal y su ubicación (página, sección, caracteres, SHA-256 del origen);
-  - la evidencia y las comprobaciones de la Fase 5;
-  - las dimensiones y comprobaciones de la Fase 6.
-- **Revisión científica** (botón «Revisión» de cada artículo):
-  - visor del **PDF original** dentro de la aplicación, en solo lectura; también disponible mientras un análisis subido se procesa;
-  - al seleccionar una afirmación, el visor salta a la página registrada en su procedencia;
-  - **diagnóstico de extracción** por documento: estado de lectura, páginas, caracteres, secciones detectadas, afirmaciones, candidatos rechazados, fragmentos poco fiables y advertencias; con cero afirmaciones se muestra un aviso explícito de que eso no implica ausencia de contenido científico;
-  - **panel de veredictos** agrupado en `Verified`, `Contradicted` y `Cannot be assessed`, con texto literal, razonamiento, referencia exacta, evidencia, comprobaciones y **alcance de la comprobación**. Cada `Verified` aclara que no es una reproducción científica completa.
-- **Dossiers.** Lectura de los entregables oficiales, en solo lectura.
-- **Nuevo análisis.** Permite subir de 1 a 5 artículos (PDF principal obligatorio) con:
-  - suplementos (`.pdf`, `.md`);
-  - datos (`.csv`, `.xlsx`, `.xls`, `.rda`, `.rd`);
-  - código.
+```powershell
+.\.venv\Scripts\python.exe -c "from pathlib import Path; from src.analysis_jobs import run_existing_pipeline; run_existing_pipeline(Path('.').resolve(), print)"
+```
 
-  Límites: 40 archivos y 100 MB por envío. Cada análisis se procesa en una carpeta aislada (`workspace/analyses/<id>/`) con el mismo pipeline, sin tocar el corpus ni los resultados oficiales. El código se guarda pero **no se ejecuta ni se analiza**. Los datos se inventarían, pero solo alimentan la Fase 6 si coinciden con un perfil existente.
-- **Preferencias.** Idioma de la interfaz (inglés/español) y tema (oscuro/claro), guardados en el navegador. El texto de los artículos, la evidencia, las notas de los artefactos y los dossiers se muestran siempre en su idioma original.
+(Para revisar artículos usa siempre `src.run_review`, que crea una carpeta nueva en cada ejecución. El comando anterior escribe en la raíz del repositorio y no debe repetirse sobre resultados ya existentes: ver [KF-2](docs/FAILURE_CASE.md#2-kf-2-hash-no-reproducible-entre-procesos).)
 
-### API
+## 11. API
 
-Todas las rutas son `GET`, salvo la carga de análisis. Cualquier otro método devuelve `405`.
+Todas las rutas son `GET`, salvo la subida de análisis. Cualquier otro método devuelve `405`.
 
 | Ruta | Contenido |
 |---|---|
 | `/api/health`, `/api/meta` | Estado, ejecución vigente y vocabulario de estados |
 | `/api/papers` | Lista de artículos |
-| `/api/papers/{id}` | Detalle del artículo |
+| `/api/papers/{id}` | Detalle de un artículo |
 | `/api/papers/{id}/claims` | Afirmaciones; filtros `status`, `scope`, `verdict`, `category` |
-| `/api/papers/{id}/claims/{ref o uid}` | Detalle de una afirmación |
+| `/api/papers/{id}/claims/{ref}` | Detalle de una afirmación |
 | `/api/papers/{id}/datasets` | Conjuntos de datos indexados |
-| `/api/dossiers[/{ruta}]` | Entregables oficiales (`.md`, `.json`) |
-| `/api/pdf/{id}/{archivo}` | PDF original autorizado (solo los PDF inventariados de ese artículo; se rechaza cualquier otra ruta) |
+| `/api/review/{id}` | Afirmaciones agrupadas por veredicto, con alcance, evidencia y enlace a su página |
 | `/api/diagnostics/{id}` | Diagnóstico de extracción por documento |
-| `/api/review/{id}` | Afirmaciones agrupadas por veredicto, con alcance, evidencia y enlace a página |
-| `POST /api/analyses` | Subida *multipart*. Exige la cabecera `X-Domingrix-Upload: 1` y que el origen sea la propia aplicación |
-| `/api/analyses[/{id}]` | Lista y estado de los análisis |
-| `/api/analyses/{id}/papers/...` | Las rutas de artículos sobre los resultados de un análisis |
-| `/api/analyses/{id}/dossiers[/{ruta}]` | Dossiers de un análisis |
-| `/api/analyses/{id}/pdf\|diagnostics\|review/...` | Lo mismo sobre un análisis (el PDF, también durante el procesamiento) |
+| `/api/pdf/{id}/{archivo}` | PDF original. Solo se sirven los PDF inventariados del artículo; cualquier otra ruta se rechaza |
+| `/api/dossiers[/{ruta}]` | Dossiers y resumen de la colección (`.md`, `.json`) |
+| `POST /api/analyses` | Subida *multipart* desde la propia aplicación |
+| `/api/analyses[/{id}]` | Lista y estado de los análisis subidos |
+| `/api/analyses/{id}/…` | Las mismas rutas sobre un análisis subido |
 
-El servidor escucha en `127.0.0.1` y **no tiene autenticación**: está pensado para uso local.
+Ejemplo: `curl http://127.0.0.1:8000/api/review/01_Meigs_2008_Type_2_Diabetes`.
 
-## Ejemplo de uso
-
-1. Instala las dependencias (ver «Instalación») y copia el corpus en `Data/AI_Robotix_Hackathon_Papers/`.
-2. Genera los artefactos (paso 1 de «Ejecución»; unos 30 s con los 5 artículos).
-3. Arranca la aplicación con `.\.venv\Scripts\python.exe -m src.app_server` y abre http://127.0.0.1:8000/.
-4. En **Artículos**, elige por ejemplo *Meigs 2008* y pulsa **Revisión**:
-   - a la izquierda, el PDF original;
-   - a la derecha, el diagnóstico de extracción (en la ejecución vigente: 12 páginas y 33 afirmaciones del PDF principal);
-   - debajo, los veredictos: 2 `Verified` con alcance «coherencia con lo publicado», 0 `Contradicted` y 40 `Cannot be assessed`, cada uno con su motivo.
-5. Pulsa **Ir a la página N** en una afirmación para ver el pasaje en el PDF, o **Ficha completa** para la evidencia y las comprobaciones de las Fases 5 y 6.
-6. Para analizar un artículo propio, usa **Nuevo análisis**: sube el PDF (y, si los hay, suplementos y datos), sigue el progreso mientras lees el PDF y abre la revisión al terminar.
-
-Consulta por API: `curl http://127.0.0.1:8000/api/review/01_Meigs_2008_Type_2_Diabetes`.
-
-## Limitaciones conocidas
-
-Resumen; el detalle está en [docs/KNOWN_FAILURES.md](docs/KNOWN_FAILURES.md) y [docs/METHODOLOGY.md](docs/METHODOLOGY.md#6-límites-científicos).
-
-- **Exhaustividad de la extracción no medida.** `heuristic_v1` usa patrones léxicos en inglés, omite en silencio algunas frases cuantitativas (KF-1) y puede no extraer nada de documentos en otros idiomas.
-- **`Cannot be assessed` es el estado mayoritario** (299 de 303) porque faltan datos subyacentes; no significa «falso».
-- **`Verified` tiene alcance limitado**: coherencia con valores publicados o con datos procesados por los autores, nunca reproducción completa.
-- **La Fase 6 solo cubre los artículos con recetas** (Meigs 2008 y Strittmatter 1993); el resto queda `NOT_ASSESSABLE`.
-- **Regenerar el pipeline sobre la misma raíz** produce un segundo índice y la aplicación deja de cargar (KF-2); regenera en una copia limpia.
-- **Uso local**: servidor sin autenticación; el visor depende del lector de PDF del navegador (`#page=N`) y no resalta el pasaje exacto.
-- **Solo probado en Windows 11 con Python 3.15.2.**
-
-## Estructura del repositorio
+## 12. Estructura del repositorio
 
 ```
-src/              pipeline (Fases 4–6), repositorio de resultados, API, servidor, revisión y dossiers
-frontend/         aplicación web estática (sin dependencias externas)
-config/           perfiles de conjuntos de datos (starter_dataset_profiles.json)
-docs/             metodología, fallos conocidos, detalles de ejecución y especificación de dossiers
-tests/            pruebas (pytest)
-requirements.txt  dependencias
+src/                código del sistema (lectura, extracción, verificación, reproducibilidad, dossiers, API y servidor)
+  run_review.py     revisión de cualquier carpeta con un solo comando
+  app_server.py     aplicación web
+frontend/           interfaz web (HTML, CSS y JavaScript sin dependencias externas)
+config/             perfiles de los conjuntos de datos conocidos
+docs/               documento del proyecto, caso de fallo, detalles de ejecución y especificación de dossiers
+tests/              pruebas (pytest)
+requirements.txt    dependencias
 ```
 
-No incluidos (se generan o se aportan localmente): `Data/`, `outputs/`, `deliverables/`, `eval/`, `workspace/`.
+No se incluyen en el repositorio, porque se aportan o se generan localmente:
+- los artículos (`Data/`);
+- los resultados (`outputs/`, `deliverables/`);
+- las ejecuciones (`workspace/`).
 
-## Documentación
+## 13. Documentación
 
-- [docs/METHODOLOGY.md](docs/METHODOLOGY.md): metodología, arquitectura y límites científicos.
-- [docs/KNOWN_FAILURES.md](docs/KNOWN_FAILURES.md): fallos comprobados.
-- [docs/RUN_DETAILS.md](docs/RUN_DETAILS.md): versiones, modelos, proveedores, tiempos y costos.
-- [docs/dossier/DOSSIER_SPEC.md](docs/dossier/DOSSIER_SPEC.md): especificación de los dossiers.
+| Documento | Contenido |
+|---|---|
+| [docs/PROJECT.md](docs/PROJECT.md) | **Documento del proyecto:** cómo lee cada artículo, cómo contrasta las afirmaciones con datos, tablas, figuras y código, cómo escribe cada dossier, decisiones de diseño y límites |
+| [docs/FAILURE_CASE.md](docs/FAILURE_CASE.md) | **Caso de fallo documentado:** una afirmación cuantitativa que el sistema omite, por qué ocurre y cómo reproducirlo |
+| [docs/RUN_DETAILS.md](docs/RUN_DETAILS.md) | **Detalles de ejecución:** versiones, modelos, proveedores, tiempos y costes |
+| [docs/dossier/DOSSIER_SPEC.md](docs/dossier/DOSSIER_SPEC.md) | Especificación completa del dossier y del resumen de la colección |
+
+## 14. Limitaciones conocidas
+
+- **Extracción.** Las reglas son léxicas y en inglés. Algunas frases cuantitativas se omiten sin dejar rastro ([caso de fallo](docs/FAILURE_CASE.md)), y en documentos en otros idiomas la extracción puede ser nula. La aplicación lo advierte en esos casos.
+- **Sin OCR.** Un PDF escaneado sin capa de texto no aporta afirmaciones.
+- **El código no se ejecuta.** Por seguridad, se informa de su presencia, pero no se comprueba que reproduzca los resultados.
+- **Reproducibilidad.** El recálculo independiente depende de recetas para conjuntos de datos concretos (hoy, Meigs 2008 y Strittmatter 1993). Un artículo nuevo recibe extracción, verificación y dossier, pero su reproducibilidad queda `NOT_ASSESSABLE`.
+- **Recomendación.** Es una categoría técnica (`CLARIFICATION_REQUESTED`, `ADDITIONAL_MATERIALS_REQUESTED` o `NOT_DETERMINABLE`) y no se traduce automáticamente a una decisión editorial. La razón se explica en el [documento del proyecto](docs/PROJECT.md#82-recomendación).
+- **Entre artículos.** No se evalúan concordancias ni contradicciones científicas entre estudios distintos; sí se detectan los datos compartidos.
+- **Plataforma.** Solo se ha probado con Python 3.15.2 en Windows 11.
 
 ## Licencia
 
-El repositorio no incluye ningún archivo de licencia. Los artículos y datos del corpus pertenecen a sus autores y editoriales y no se distribuyen aquí.
+El repositorio no incluye un archivo de licencia. Los artículos y datos de la colección pertenecen a sus autores y editoriales y no se distribuyen aquí.

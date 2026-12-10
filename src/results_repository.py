@@ -28,6 +28,7 @@ from collections import Counter
 import copy
 from dataclasses import dataclass
 import json
+import re
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -52,6 +53,8 @@ from src.reproducibility_types import ReproducibilityDimension, ReproducibilityS
 from src.reproduction_kernels import CATEGORY_PROVENANCE, SCIENTIFIC_SCOPE_RANK
 
 PHASE5_VERDICTS = ("Verified", "Contradicted", "Cannot be assessed")
+# Index prefix of a paper folder ("01_", "U01_"); dropped from the display title only.
+_INDEX_PREFIX = re.compile(r"^[A-Za-z]?\d{1,3}_(?=.)")
 
 
 class ResultsRepositoryError(Exception):
@@ -238,7 +241,7 @@ def build_paper_views(
     ]
     paper = {
         "paper_id": paper_id,
-        "title": paper_id.split("_", 1)[-1].replace("_", " "),
+        "title": _INDEX_PREFIX.sub("", paper_id).replace("_", " "),
         "counts": {
             "claims": len(claims),
             "datasets": len(datasets),

@@ -72,6 +72,9 @@ from src.evidence_verifier import (
 )
 
 
+from src.document_inventory import DEFAULT_PAPERS_REL_DIR as _PAPERS_DIR_FOR_CORPUS  # noqa: E402
+from src.document_inventory import DEFAULT_PROJECT_ROOT as _PROJECT_ROOT_FOR_CORPUS  # noqa: E402
+
 def _snapshot_directory(target_dir: Path) -> dict[str, tuple[int, int, str]]:
     snapshot: dict[str, tuple[int, int, str]] = {}
     for path in sorted(target_dir.rglob("*")):
@@ -491,6 +494,11 @@ class TestStage1ConservativeMatchingAndInvariants(unittest.TestCase):
         )
 
 
+@unittest.skipUnless(
+    (_PROJECT_ROOT_FOR_CORPUS / _PAPERS_DIR_FOR_CORPUS).is_dir(),
+    "CORPUS: requires the hackathon starter papers in Data/AI_Robotix_Hackathon_Papers "
+    "(not distributed with the repository)",
+)
 class TestStage1FiveStarterPapersEndToEnd(unittest.TestCase):
     """End-to-end validation across all five starter papers under Stage 1 strict rules."""
 

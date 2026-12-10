@@ -223,8 +223,9 @@ def run_existing_pipeline(job_root: Path, on_step: Callable[[str], None]) -> dic
     on_step("phase6")
     run_collection(project_root=job_root)
     on_step("dossiers")
-    generate_deliverables(project_root=job_root, output_root=job_root / "deliverables", language="en")
-    return {}
+    report = generate_deliverables(project_root=job_root, output_root=job_root / "deliverables", language="en")
+    # Never hide a dossier that could not be generated: callers report these explicitly.
+    return {"deliverables_dir": str(report.output_dir), "dossier_failures": dict(report.failures)}
 
 
 # ---------------------------------------------------------------------------
@@ -333,8 +334,11 @@ class AnalysisStore:
         job_dir = self.root / job_id
         started = time.monotonic()
         try:
-            self._pipeline(job_dir, lambda step: self._update(job_id, status="running", step=step))
+            result = self._pipeline(job_dir, lambda step: self._update(job_id, status="running", step=step))
             summary = self._summarise(job_id)
+            failures = (result or {}).get("dossier_failures") if isinstance(result, dict) else None
+            if failures:
+                summary["dossier_failures"] = {k: str(v)[:300] for k, v in failures.items()}
             self._update(job_id, status="done", step="done", summary=summary,
                          duration_seconds=round(time.monotonic() - started, 2))
         except Exception as exc:  # noqa: BLE001 — every failure is reported to the user

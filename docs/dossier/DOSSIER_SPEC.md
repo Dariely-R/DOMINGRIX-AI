@@ -12,7 +12,7 @@
    - un **texto de plantilla** con identificador fijo (§9), rellenado con valores de los artefactos;
    - un **texto literal** de un artefacto, con la ruta de su campo de origen o con una cita verificada.
 
-   No hay texto libre generado ni modelos de lenguaje.
+   No hay texto libre generado.
 2. **Fuente única.** Se genera primero el **JSON**; el **Markdown** se obtiene solo a partir del JSON e incluye su `content_hash`.
 3. **Entradas de solo lectura:**
    - artefactos vigentes de las Fases 4–6 (vía `ResultsRepository`);
@@ -305,7 +305,7 @@ Las citas `file` solo se permiten para evidencia de la Fase 5 que **no** tiene u
 ## 10. Limitaciones fijas (`LIM-*`, en todos los dossiers y en el resumen)
 
 - `LIM-01`: Extracción heurística determinista (`heuristic_v1`); puede omitir claims.
-- `LIM-02`: Sin modelos de lenguaje; el resumen describe la evaluación, no el contenido científico.
+- `LIM-02`: el resumen describe la evaluación, no el contenido científico.
 - `LIM-03`: El código no se ejecuta.
 - `LIM-04`: Las recetas de reproducción existen solo para algunos artículos; los demás claims son `NOT_ASSESSABLE` en reproducibilidad.
 - `LIM-05`: La procedencia verifica archivos, no ciencia.

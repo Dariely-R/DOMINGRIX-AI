@@ -42,6 +42,9 @@ from src.evidence_verifier import (
 )
 
 
+from src.document_inventory import DEFAULT_PAPERS_REL_DIR as _PAPERS_DIR_FOR_CORPUS  # noqa: E402
+from src.document_inventory import DEFAULT_PROJECT_ROOT as _PROJECT_ROOT_FOR_CORPUS  # noqa: E402
+
 def _build_synthetic_workspace(root: Path) -> tuple[CollectionClaimsReport, VerificationConfig]:
     """Creates a minimal self-contained synthetic workspace inside ``root``."""
     paper_dir = root / "Data" / "AI_Robotix_Hackathon_Papers" / "synth_paper_01"
@@ -419,6 +422,11 @@ class TestArtifactStoreStalenessDetection(unittest.TestCase):
             )
 
 
+@unittest.skipUnless(
+    (_PROJECT_ROOT_FOR_CORPUS / _PAPERS_DIR_FOR_CORPUS).is_dir(),
+    "CORPUS: requires the hackathon starter papers in Data/AI_Robotix_Hackathon_Papers "
+    "(not distributed with the repository)",
+)
 class TestArtifactStoreRealStarterPaperIntegration(unittest.TestCase):
     """Tests persistence, upstream verification, and freshness against a real starter paper."""
 

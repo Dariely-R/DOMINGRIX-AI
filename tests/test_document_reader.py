@@ -51,6 +51,9 @@ from src.document_reader import (
 )
 
 
+from src.document_inventory import DEFAULT_PAPERS_REL_DIR as _PAPERS_DIR_FOR_CORPUS  # noqa: E402
+from src.document_inventory import DEFAULT_PROJECT_ROOT as _PROJECT_ROOT_FOR_CORPUS  # noqa: E402
+
 def _create_synthetic_pdf(target_path: Path, page_texts: list[str]) -> None:
     """Builds a valid multi-page PDF with extractable Helvetica text using pypdf."""
     writer = pypdf.PdfWriter()
@@ -483,6 +486,11 @@ class TestDocumentReaderErrorsAndEdgeCases(unittest.TestCase):
             self.assertEqual(res.error_type, "UnreadableDocumentError")
 
 
+@unittest.skipUnless(
+    (_PROJECT_ROOT_FOR_CORPUS / _PAPERS_DIR_FOR_CORPUS).is_dir(),
+    "CORPUS: requires the hackathon starter papers in Data/AI_Robotix_Hackathon_Papers "
+    "(not distributed with the repository)",
+)
 class TestDocumentReaderResearchCollectionIntegrity(unittest.TestCase):
     """Verifies read-only reading across the real dataset without modifying files."""
 
